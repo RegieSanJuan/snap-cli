@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "A standalone browser automation CLI for coding agents and humans"
 readme = "../../README.md"
 keywords = ["browser", "automation", "cdp", "cli", "ai-agents"]

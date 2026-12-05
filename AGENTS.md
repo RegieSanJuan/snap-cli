@@ -26,7 +26,7 @@ Doc/code sync is part of every change, not a follow-up:
 | Workspace layout, module seams, daemon/IPC protocol, or `BrowserDriver` trait | `docs/architecture.md` |
 | Major technical choice (CDP transport, BiDi driver, trace format) | New ADR in `docs/adr/` |
 | Build/test/demo/release commands, dependencies, or MSRV (`Cargo.toml`, `xtask/`, `.github/workflows/`) | `README.md` and `CLAUDE.md` Commands |
-| User-facing behavior or milestone completion | `CHANGELOG.md` (once created in `P0-01`) |
+| User-facing behavior or milestone completion | `CHANGELOG.md` |
 
 When code and a doc disagree, verify the code first and update stale text. If a doc could not be updated, report it explicitly.
 
