@@ -1,0 +1,48 @@
+name: Feature request
+description: Propose a change to Snap CLI.
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal or problem
+      description: Describe the workflow and the problem the change would solve.
+    validations:
+      required: true
+  - type: input
+    id: phase-milestone
+    attributes:
+      label: Phase and milestone
+      placeholder: "Phase 1, M1 MVP v0.1.0"
+  - type: dropdown
+    id: tier
+    attributes:
+      label: Tier
+      description: Select the proposed tier if known.
+      options:
+        - T1
+        - T2
+        - T3
+  - type: textarea
+    id: surface
+    attributes:
+      label: Proposed CLI or API surface
+      description: Include example commands, flags, outputs, and error behavior where applicable.
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: Dependencies
+      description: Link any prerequisite issues or decisions.
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: List observable outcomes that define completion.
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification plan
+      description: List the commands, fixtures, and platforms needed to verify the change.
+    validations:
+      required: true
