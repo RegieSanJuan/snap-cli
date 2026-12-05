@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::process::ExitCode;
 
+mod browser;
 mod platform;
 
 const HELP: &str = "Usage: snap-cli [OPTION]\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version";

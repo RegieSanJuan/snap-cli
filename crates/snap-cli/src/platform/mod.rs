@@ -13,6 +13,13 @@ use std::time::{Duration, Instant};
 mod unix;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+mod windows_browser;
+#[cfg(windows)]
+pub(crate) use windows_browser::{
+    browser_app_paths, browser_product_name, create_private_dir, profile_nonce,
+    transient_profile_lock,
+};
 
 #[cfg(unix)]
 use unix as os;
@@ -95,7 +102,10 @@ impl ProcessTree {
     }
 }
 
-fn wait_until(deadline: Instant, mut ready: impl FnMut() -> io::Result<bool>) -> io::Result<bool> {
+pub(crate) fn wait_until(
+    deadline: Instant,
+    mut ready: impl FnMut() -> io::Result<bool>,
+) -> io::Result<bool> {
     loop {
         if ready()? {
             return Ok(true);

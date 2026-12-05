@@ -14,7 +14,9 @@ See [PLAN.md §4](../PLAN.md#4-mvp-cli-contract-v010) for the MVP contract.
 | `--timeout <ms>` | `SNAP_TIMEOUT` | Sets the deadline in milliseconds. Defaults to `15000`. |
 | `-v`, `--verbose` | `SNAP_LOG=debug` | Writes diagnostics to stderr. |
 
-`SNAP_BROWSER_PATH` provides the browser executable path for `open`.
+`open` resolves `--browser-path`, then `SNAP_BROWSER_PATH`, then `--browser`.
+With no selection, it tries Chrome, Chromium, Edge, and Brave in that order.
+An invalid path override or an unavailable requested browser returns `BROWSER_NOT_FOUND`.
 `SNAP_STATE_DIR` overrides the session state directory.
 `SNAP_NO_SANDBOX=1` opts out of Chromium's sandbox and emits a warning to stderr.
 
