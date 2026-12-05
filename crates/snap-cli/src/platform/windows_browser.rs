@@ -20,7 +20,9 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
     TokenUser,
 };
-use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateDirectoryW, GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+};
 use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY,
     RRF_SUBKEY_WOW6464KEY, RegGetValueW,
@@ -87,6 +89,61 @@ fn registry_executable(data: &[u16]) -> Option<PathBuf> {
         .unwrap_or(value);
     let path = PathBuf::from(OsString::from_wide(unquoted));
     path.is_absolute().then_some(path)
+}
+
+/// Read PE version metadata without launching the executable.
+pub(crate) fn browser_product_name(path: &Path) -> Option<String> {
+    let mut path: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if path.contains(&0) {
+        return None;
+    }
+    path.push(0);
+    // SAFETY: the path is NUL-terminated; the unused out pointer is optional.
+    let bytes = unsafe { GetFileVersionInfoSizeW(path.as_ptr(), null_mut()) };
+    if !(1..=1_048_576).contains(&bytes) {
+        return None;
+    }
+    let mut data = vec![0_u16; (bytes as usize).div_ceil(size_of::<u16>())];
+    // SAFETY: data is writable for at least the advertised byte count.
+    if unsafe { GetFileVersionInfoW(path.as_ptr(), 0, bytes, data.as_mut_ptr().cast()) } == 0 {
+        return None;
+    }
+
+    version_words(&data, r"\VarFileInfo\Translation", size_of::<u16>())?
+        .chunks_exact(2)
+        .find_map(|pair| {
+            let key = format!(
+                r"\StringFileInfo\{:04x}{:04x}\ProductName",
+                pair[0], pair[1]
+            );
+            let product = version_words(&data, &key, 1)?;
+            let end = product
+                .iter()
+                .position(|&word| word == 0)
+                .unwrap_or(product.len());
+            String::from_utf16(&product[..end]).ok()
+        })
+}
+
+fn version_words<'a>(
+    data: &'a [u16],
+    key: &str,
+    length_units_per_word: usize,
+) -> Option<&'a [u16]> {
+    let key: Vec<u16> = key.encode_utf16().chain([0]).collect();
+    let mut value = null_mut();
+    let mut len = 0;
+    // SAFETY: data contains a version block populated by GetFileVersionInfoW.
+    // The output pointer is range-checked before indexing the original slice.
+    if unsafe { VerQueryValueW(data.as_ptr().cast(), key.as_ptr(), &mut value, &mut len) } == 0 {
+        return None;
+    }
+    let offset = (value as usize).checked_sub(data.as_ptr() as usize)?;
+    if offset % size_of::<u16>() != 0 {
+        return None;
+    }
+    data.get(offset / size_of::<u16>()..)?
+        .get(..len as usize / length_units_per_word)
 }
 
 pub(crate) fn profile_nonce() -> io::Result<u128> {
@@ -203,6 +260,13 @@ fn check(success: i32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_product_name_from_a_native_pe_version_resource() {
+        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let kernel = windows.join(r"System32\kernel32.dll");
+        assert!(browser_product_name(&kernel).is_some_and(|name| !name.is_empty()));
+    }
 
     #[test]
     fn app_paths_default_value_accepts_absolute_paths_and_optional_quotes() {

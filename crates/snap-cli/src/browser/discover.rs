@@ -28,7 +28,7 @@ impl BrowserKind {
             #[cfg(windows)]
             Self::Chrome => &["chrome.exe"],
             #[cfg(windows)]
-            Self::Chromium => &["chromium.exe"],
+            Self::Chromium => &["chrome.exe", "chromium.exe"],
             #[cfg(windows)]
             Self::Edge => &["msedge.exe"],
             #[cfg(windows)]
@@ -109,19 +109,44 @@ impl std::error::Error for DiscoveryError {}
 pub(crate) fn discover(opts: &DiscoverOpts<'_>) -> Result<BrowserExe, LaunchError> {
     let override_path = env::var_os("SNAP_BROWSER_PATH");
     let paths = DiscoveryPaths::from_environment();
-    resolve(opts, override_path.as_deref().map(Path::new), |kind| {
-        paths.candidates(kind)
-    })
+    resolve(
+        opts,
+        override_path.as_deref().map(Path::new),
+        |kind| paths.candidates(kind),
+        matches_kind,
+    )
     .map_err(|error| LaunchError {
         failure: LaunchFailure::Discovery(error),
         cleanup: None,
     })
 }
 
+fn matches_kind(_kind: BrowserKind, _path: &Path) -> bool {
+    #[cfg(windows)]
+    if matches!(_kind, BrowserKind::Chrome | BrowserKind::Chromium) {
+        return crate::platform::browser_product_name(_path)
+            .is_some_and(|name| windows_chrome_product_matches(_kind, &name));
+    }
+    true
+}
+
+#[cfg(any(test, windows))]
+fn windows_chrome_product_matches(kind: BrowserKind, product_name: &str) -> bool {
+    matches!(
+        (kind, product_name),
+        (BrowserKind::Chromium, "Chromium")
+            | (
+                BrowserKind::Chrome,
+                "Google Chrome" | "Google Chrome for Testing"
+            )
+    )
+}
+
 fn resolve(
     opts: &DiscoverOpts<'_>,
     environment: Option<&Path>,
     candidates: impl Fn(BrowserKind) -> Vec<PathBuf>,
+    matches_kind: impl Fn(BrowserKind, &Path) -> bool,
 ) -> Result<BrowserExe, DiscoveryError> {
     if let Some((path, source)) = opts
         .path
@@ -140,8 +165,12 @@ fn resolve(
     kinds
         .iter()
         .copied()
-        .flat_map(candidates)
-        .find_map(|path| executable(&path).ok())
+        .flat_map(|kind| candidates(kind).into_iter().map(move |path| (kind, path)))
+        .find_map(|(kind, path)| {
+            executable(&path)
+                .ok()
+                .filter(|path| matches_kind(kind, path))
+        })
         .map(BrowserExe::new)
         .ok_or(DiscoveryError::NotFound(opts.kind))
 }

@@ -17,7 +17,8 @@ mod windows;
 mod windows_browser;
 #[cfg(windows)]
 pub(crate) use windows_browser::{
-    browser_app_paths, create_private_dir, profile_nonce, transient_profile_lock,
+    browser_app_paths, browser_product_name, create_private_dir, profile_nonce,
+    transient_profile_lock,
 };
 
 #[cfg(unix)]

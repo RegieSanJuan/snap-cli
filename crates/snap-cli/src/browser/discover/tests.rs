@@ -2,6 +2,14 @@ use super::*;
 use crate::browser::profile::Profile;
 use std::fs;
 
+fn resolve_fixture(
+    opts: &DiscoverOpts<'_>,
+    environment: Option<&Path>,
+    candidates: impl Fn(BrowserKind) -> Vec<PathBuf>,
+) -> Result<BrowserExe, DiscoveryError> {
+    resolve(opts, environment, candidates, |_, _| true)
+}
+
 fn file(root: &Path, name: &str) -> PathBuf {
     let path = root.join(name);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -33,14 +41,14 @@ fn overrides_are_authoritative_and_kinds_never_fall_back() {
         }
     };
     assert_eq!(
-        resolve(&opts, Some(&environment), candidates)
+        resolve_fixture(&opts, Some(&environment), candidates)
             .unwrap()
             .path(),
         flag
     );
     opts.path = Some(&missing);
     assert!(matches!(
-        resolve(&opts, Some(&environment), candidates),
+        resolve_fixture(&opts, Some(&environment), candidates),
         Err(DiscoveryError::Override {
             source: "--browser-path",
             ..
@@ -48,31 +56,34 @@ fn overrides_are_authoritative_and_kinds_never_fall_back() {
     ));
     opts.path = None;
     assert_eq!(
-        resolve(&opts, Some(&environment), candidates)
+        resolve_fixture(&opts, Some(&environment), candidates)
             .unwrap()
             .path(),
         environment
     );
     assert!(matches!(
-        resolve(&opts, Some(&missing), candidates),
+        resolve_fixture(&opts, Some(&missing), candidates),
         Err(DiscoveryError::Override {
             source: "SNAP_BROWSER_PATH",
             ..
         })
     ));
     assert!(matches!(
-        resolve(&opts, Some(Path::new("")), candidates),
+        resolve_fixture(&opts, Some(Path::new("")), candidates),
         Err(DiscoveryError::Override {
             source: "SNAP_BROWSER_PATH",
             ..
         })
     ));
     assert!(matches!(
-        resolve(&opts, None, candidates),
+        resolve_fixture(&opts, None, candidates),
         Err(DiscoveryError::NotFound(Some(BrowserKind::Brave)))
     ));
     opts.kind = None;
-    assert_eq!(resolve(&opts, None, candidates).unwrap().path(), chrome);
+    assert_eq!(
+        resolve_fixture(&opts, None, candidates).unwrap().path(),
+        chrome
+    );
 }
 
 #[test]
@@ -85,7 +96,7 @@ fn default_order_is_chrome_chromium_edge_brave() {
         kind: None,
     };
     for (start, expected) in paths.iter().enumerate() {
-        let result = resolve(&opts, None, |kind| {
+        let result = resolve_fixture(&opts, None, |kind| {
             let index = BrowserKind::ORDER
                 .iter()
                 .position(|value| *value == kind)
@@ -164,4 +175,73 @@ fn windows_standard_installs_cover_system_and_per_user_paths() {
             assert!(candidates.contains(&root.join(suffix)));
         }
     }
+}
+
+#[test]
+fn windows_shared_chrome_executable_name_requires_matching_product() {
+    let root = Profile::create(&env::temp_dir()).unwrap();
+    let chrome = file(root.path(), "google/chrome.exe");
+    let testing = file(root.path(), "testing/chrome.exe");
+    let chromium = file(root.path(), "upstream/chrome.exe");
+    let unknown = file(root.path(), "unknown/chrome.exe");
+    let matches = |kind, path: &Path| {
+        let product = if path == chrome {
+            "Google Chrome"
+        } else if path == testing {
+            "Google Chrome for Testing"
+        } else if path == chromium {
+            "Chromium"
+        } else {
+            ""
+        };
+        windows_chrome_product_matches(kind, product)
+    };
+    for (kind, order, expected) in [
+        (
+            BrowserKind::Chromium,
+            vec![&unknown, &chrome, &testing, &chromium],
+            &chromium,
+        ),
+        (
+            BrowserKind::Chrome,
+            vec![&chromium, &unknown, &chrome, &testing],
+            &chrome,
+        ),
+        (BrowserKind::Chrome, vec![&testing], &testing),
+    ] {
+        let opts = DiscoverOpts {
+            path: None,
+            kind: Some(kind),
+        };
+        let result = resolve(
+            &opts,
+            None,
+            |_| order.iter().map(|path| (*path).clone()).collect(),
+            matches,
+        )
+        .unwrap();
+        assert_eq!(result.path(), expected);
+    }
+    let override_opts = DiscoverOpts {
+        path: Some(&unknown),
+        kind: Some(BrowserKind::Chromium),
+    };
+    assert_eq!(
+        resolve(&override_opts, None, |_| vec![], matches)
+            .unwrap()
+            .path(),
+        unknown
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_chromium_candidates_include_the_upstream_executable_name() {
+    let paths = DiscoveryPaths {
+        path: vec![PathBuf::from(r"C:\fixture\PATH")],
+        install_roots: vec![],
+    };
+    let candidates = paths.candidates(BrowserKind::Chromium);
+    assert!(candidates.contains(&paths.path[0].join("chrome.exe")));
+    assert!(candidates.contains(&paths.path[0].join("chromium.exe")));
 }

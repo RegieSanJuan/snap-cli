@@ -158,18 +158,17 @@ fn failed_launches_remove_the_profile() {
         session: "failure",
     };
     let exe = BrowserExe::test_path(executable.clone());
-    for (tail, expect_timeout) in [("exit 1", false), ("exec /bin/sleep 30", true)] {
+    for (tail, expect_timeout) in [
+        ("exit 1", false),
+        ("trap '' TERM; exec /bin/sleep 30", true),
+    ] {
         fs::write(&executable, format!("#!/bin/sh\nfor arg do\n case $arg in\n  --user-data-dir=*) printf '%s' \"${{arg#*=}}\" > \"$0.profile\";;\n esac\ndone\n{tail}\n")).unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-        let err = launch_in(
-            &exe,
-            &opts,
-            fixture.path(),
-            false,
-            Instant::now() + Duration::from_millis(400),
-        )
-        .err()
-        .unwrap();
+        let deadline = Instant::now() + Duration::from_millis(750);
+        let err = launch_in(&exe, &opts, fixture.path(), false, deadline)
+            .err()
+            .unwrap();
+        assert!(Instant::now() < deadline + Duration::from_millis(250));
         assert_eq!(
             matches!(err.failure, LaunchFailure::ReadinessTimeout { .. }),
             expect_timeout
@@ -192,4 +191,17 @@ fn launch_reserves_the_default_viewport_for_callers_that_omit_it() {
             .iter()
             .any(|arg| arg == "--window-size=1280,720")
     );
+}
+
+#[test]
+fn startup_reserves_rollback_time_inside_the_caller_deadline() {
+    let now = Instant::now();
+    let short = now + Duration::from_millis(900);
+    assert_eq!(
+        readiness_deadline(now, short),
+        now + Duration::from_millis(600)
+    );
+    let long = now + Duration::from_secs(20);
+    assert_eq!(readiness_deadline(now, long), now + Duration::from_secs(18));
+    assert_eq!(readiness_deadline(now, now), now);
 }

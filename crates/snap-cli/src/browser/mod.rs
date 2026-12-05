@@ -16,7 +16,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -107,7 +107,15 @@ pub(crate) enum LaunchFailure {
 #[derive(Debug)]
 pub(crate) struct LaunchError {
     pub(crate) failure: LaunchFailure,
-    pub(crate) cleanup: Option<ShutdownReport>,
+    pub(crate) cleanup: Option<Box<FailedLaunchCleanup>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct FailedLaunchCleanup {
+    pub(crate) report: ShutdownReport,
+    pub(crate) profile_path: PathBuf,
+    /// A recovery candidate. Verify the session marker and process identity.
+    pub(crate) browser_pid: Option<u32>,
 }
 
 impl fmt::Display for LaunchError {
@@ -161,6 +169,9 @@ impl ShutdownReport {
     }
 }
 
+/// Blocking startup. On Linux call from the long-lived daemon main thread,
+/// since the kernel ties the browser's parent-death signal to that thread.
+/// Schedule this outside active polling of the single-threaded daemon runtime.
 pub(crate) fn launch(
     exe: &BrowserExe,
     opts: &LaunchOpts<'_>,
@@ -200,13 +211,15 @@ fn launch_in(
         },
         cleanup: None,
     };
-    if Instant::now() >= deadline {
+    let now = Instant::now();
+    if now >= deadline {
         return Err(timeout());
     }
+    let ready_by = readiness_deadline(now, deadline);
     fs::create_dir_all(parent).map_err(profile_error)?;
     let mut profile = Profile::create(parent).map_err(profile_error)?;
-    if Instant::now() >= deadline {
-        return Err(rollback(timeout().failure, None, &mut profile));
+    if Instant::now() >= ready_by {
+        return Err(rollback(timeout().failure, None, &mut profile, deadline));
     }
     let mut command = Command::new(exe.path());
     command
@@ -219,17 +232,28 @@ fn launch_in(
     }
     let tree = match ProcessTree::spawn(command, deadline) {
         Ok(tree) => tree,
-        Err(error) => return Err(rollback(LaunchFailure::Spawn(error), None, &mut profile)),
+        Err(error) => {
+            return Err(rollback(
+                LaunchFailure::Spawn(error),
+                None,
+                &mut profile,
+                deadline,
+            ));
+        }
     };
-    match wait_for_endpoint(&tree, profile.path(), deadline) {
+    match wait_for_endpoint(&tree, profile.path(), ready_by) {
         Ok(endpoint) => Ok(LaunchedBrowser {
             tree: Some(tree),
             profile,
             endpoint,
             shutdown_started: false,
         }),
-        Err(failure) => Err(rollback(failure, Some(tree), &mut profile)),
+        Err(failure) => Err(rollback(failure, Some(tree), &mut profile, deadline)),
     }
+}
+
+fn readiness_deadline(now: Instant, deadline: Instant) -> Instant {
+    deadline - (deadline.saturating_duration_since(now) / 3).min(PHASE_LIMIT)
 }
 
 fn no_sandbox_enabled(value: Option<&OsStr>) -> bool {
@@ -367,10 +391,14 @@ impl LaunchedBrowser {
         self.tree.as_ref().map(ProcessTree::pid)
     }
 
-    /// The caller must bound its CDP I/O by the supplied absolute deadline.
-    /// A disconnect can still be followed by a graceful exit. Reserve time to
-    /// observe it before handing over to ProcessTree, and retain incomplete
-    /// cleanup so the caller can retry it with a new deadline.
+    /// The async close callback and root-exit observation share the first
+    /// third of the remaining time, capped at two seconds. The caller must
+    /// enforce the callback deadline for its CDP I/O.
+    ///
+    /// Root polling, process teardown and profile removal block the polling
+    /// thread. Stop accepting requests and drain or cancel in-flight work
+    /// before polling this future on a single-threaded daemon runtime.
+    /// Retry incomplete cleanup explicitly with a fresh deadline.
     pub(crate) async fn shutdown(
         &mut self,
         deadline: Instant,
@@ -404,6 +432,8 @@ impl LaunchedBrowser {
 
 impl Drop for LaunchedBrowser {
     fn drop(&mut self) {
+        // Emergency termination and an immediate check only. If the tree
+        // cannot be verified now, leave the profile for stale-state recovery.
         let now = Instant::now();
         let report = cleanup(&mut self.tree, &mut self.profile, now, now);
         if report.profile.is_none() {
@@ -416,23 +446,24 @@ fn rollback(
     failure: LaunchFailure,
     mut tree: Option<ProcessTree>,
     profile: &mut Profile,
+    deadline: Instant,
 ) -> LaunchError {
-    // Launch and rollback have distinct phase caps. An expired startup must
-    // still allow exit verification and Windows profile unlock retries.
-    let process_deadline = Instant::now() + PHASE_LIMIT;
-    let report = cleanup(
-        &mut tree,
-        profile,
-        process_deadline,
-        process_deadline + PHASE_LIMIT,
-    );
-    if report.profile.is_none() {
+    // Preserve part of the remaining caller budget for profile cleanup.
+    // ProcessTree still requests hard termination with a due deadline.
+    let now = Instant::now();
+    let process_deadline =
+        deadline.min(now + (deadline.saturating_duration_since(now) / 2).min(PHASE_LIMIT));
+    let browser_pid = tree.as_ref().map(ProcessTree::pid);
+    let report = cleanup(&mut tree, profile, process_deadline, deadline);
+    let cleanup = (!report.cleanup_complete()).then(|| {
         profile.preserve();
-    }
-    LaunchError {
-        failure,
-        cleanup: (!report.cleanup_complete()).then_some(report),
-    }
+        Box::new(FailedLaunchCleanup {
+            report,
+            profile_path: profile.path().to_owned(),
+            browser_pid,
+        })
+    });
+    LaunchError { failure, cleanup }
 }
 
 fn cleanup(
