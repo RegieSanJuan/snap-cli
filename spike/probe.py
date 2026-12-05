@@ -173,9 +173,16 @@ def controller(mode, work, chrome):
         else:
             report("close_requested", action="Browser.close")
             cdp("close", profile)
-        exit_code = browser.wait(timeout=TEARDOWN)
+        try:
+            exit_code = browser.wait(timeout=TEARDOWN)
+        except (TimeoutError, subprocess.TimeoutExpired):
+            report("chrome_exit_deadline", pid=browser.pid, deadline_s=TEARDOWN,
+                   elapsed_ms=elapsed(closing))
+            raise
         report("chrome_exit_before_cleanup", pid=browser.pid, code=exit_code, elapsed_ms=elapsed(closing))
         require(exit_code == 0, f"Chrome returned {exit_code} during normal close")
+        if job:
+            report("job_members_before_close", pids=job.members())
     finally:
         if pipe:
             pipe.close("read", "write", "chrome_read", "chrome_write")

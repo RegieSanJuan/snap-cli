@@ -17,21 +17,40 @@ function call(method, params = {}, sessionId) {
   const id = ++nextId;
   const started = performance.now();
   return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => {
+    function finish() {
+      clearTimeout(timeout);
       pending.delete(id);
+      socket.removeEventListener('close', disconnected);
+    }
+    function disconnected({ code, wasClean }) {
+      finish();
+      evidence('cdp_transport_disconnect', { method, ms: ms(started), code, wasClean });
+      // The controller still has to prove that the browser root exited with status zero.
+      resolve();
+    }
+    const timeout = setTimeout(() => {
+      finish();
+      evidence('cdp_deadline', { method, ms: ms(started) });
       reject(new Error(`${method} deadline exceeded`));
     }, 4000);
     pending.set(id, message => {
-      clearTimeout(timeout);
-      pending.delete(id);
-      evidence('cdp_reply', {method, ms: ms(started), ok: !message.error});
-      if (message.error || message.sessionId !== sessionId) {
+      finish();
+      const ok = !message.error && message.sessionId === sessionId;
+      evidence('cdp_reply', { method, ms: ms(started), ok });
+      if (!ok) {
         reject(new Error(`${method} failed: ${message.error?.message ?? 'session mismatch'}`));
       } else {
         resolve(message.result);
       }
     });
-    socket.send(JSON.stringify({ id, method, params, sessionId }));
+    try {
+      assert.equal(socket.readyState, WebSocket.OPEN, `${method} requires an open WebSocket`);
+      socket.send(JSON.stringify({ id, method, params, sessionId }));
+      if (method === 'Browser.close') socket.addEventListener('close', disconnected);
+    } catch (error) {
+      finish();
+      reject(error);
+    }
   });
 }
 
