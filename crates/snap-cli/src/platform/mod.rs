@@ -83,6 +83,8 @@ impl ProcessTree {
     /// Call after the application's graceful close attempt. All polls share
     /// this absolute deadline. A due deadline still permits a hard-kill request
     /// without waiting. Keep the tree to retry verification after `Incomplete`.
+    /// On Windows, success means the Job reports zero active processes. An
+    /// individual process handle can signal after that accounting update.
     pub(crate) fn kill(&mut self, deadline: Instant) -> io::Result<KillOutcome> {
         self.0.kill(deadline)
     }

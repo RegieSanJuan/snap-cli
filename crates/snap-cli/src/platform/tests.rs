@@ -282,10 +282,18 @@ fn kill_terminates_a_running_tree() {
 
     let deadline = Instant::now() + Duration::from_secs(3);
     let outcome = tree.kill(deadline).unwrap();
-    assert!(Instant::now() <= deadline + Duration::from_millis(250));
     assert_eq!(outcome, KillOutcome::Killed);
     #[cfg(windows)]
-    assert!(windows::has_exited(&leaf_handle).unwrap());
+    // Job accounting can reach zero before the process handles signal. Keep
+    // the Job open and confirm both exits within the original kill deadline.
+    assert!(
+        wait_until(deadline, || {
+            Ok(tree.root_exited()? && windows::has_exited(&leaf_handle)?)
+        })
+        .unwrap(),
+        "root or descendant did not exit by the teardown deadline"
+    );
+    assert!(Instant::now() <= deadline + Duration::from_millis(250));
 }
 
 #[cfg(unix)]
