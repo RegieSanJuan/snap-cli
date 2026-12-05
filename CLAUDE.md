@@ -27,6 +27,8 @@ cargo xtask demo                                        # run offline demo form 
 cargo xtask bench                                       # warm-session latency benchmark
 ```
 
+On the disposable `spike/cdp` branch, run `python -B spike/probe.py --evidence /tmp/snap-cdp-evidence.log` on macOS or Linux. See [spike/README.md](spike/README.md) for Windows and runner details.
+
 ## Issue tracker & roadmap
 
 - Issues and milestones live in GitHub (`RegieSanJuan/snap-cli`); use the `gh` CLI (`gh issue list`, `gh issue view <n> --comments`).

@@ -36,6 +36,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+The disposable [P0-04 Chromium evidence harness](spike/README.md) runs separately on the `spike/cdp` branch.
+
 ## Documentation
 
 - [PLAN.md](PLAN.md) — Phased roadmap, MVP `v0.1.0` contract, verification strategy, and release/crates.io checklist

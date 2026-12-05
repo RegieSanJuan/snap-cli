@@ -1,0 +1,44 @@
+name: P0-04 CDP platform evidence
+
+on:
+  push:
+    branches: [spike/cdp]
+
+permissions:
+  contents: read
+
+jobs:
+  evidence:
+    name: CDP evidence (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 9
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run spike against the runner's Chrome
+        shell: pwsh
+        timeout-minutes: 7
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          $evidence = Join-Path $env:RUNNER_TEMP "snap-cdp-evidence.log"
+          'python -u spike/probe.py --evidence $RUNNER_TEMP/snap-cdp-evidence.log' | Set-Content -Encoding utf8 $evidence
+          $PSNativeCommandUseErrorActionPreference = $false
+          python -u spike/probe.py --evidence $evidence
+          $code = $LASTEXITCODE
+          Add-Content -Encoding utf8 $evidence "python exit=$code"
+          Get-Content $evidence
+          exit $code
+      - name: Upload evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: snap-cdp-evidence-${{ matrix.os }}
+          path: ${{ runner.temp }}/snap-cdp-evidence.log
+          if-no-files-found: error
+          retention-days: 7
