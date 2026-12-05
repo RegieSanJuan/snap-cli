@@ -55,7 +55,7 @@ All commits, pull requests, issues, and comments represent the repository owner'
 
 Report **Verified** (exact commands and observed outputs) separately from **Not Verified / Limitations**.
 
-Once the Rust workspace is initialized (`P0-01`+):
+Run the workspace checks from the repository root.
 
 ```bash
 cargo fmt --check
@@ -70,8 +70,6 @@ cargo test -p snap-browser-cli --features e2e --test e2e
 cargo xtask demo
 cargo xtask bench
 ```
-
-Until `P0-01` lands, this repo is documentation-only; never claim Cargo or E2E checks passed when no Cargo workspace exists yet.
 
 ## Graphify
 

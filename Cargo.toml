@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["crates/snap-cli", "crates/snap-testkit", "xtask"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/RegieSanJuan/snap-cli"
+homepage = "https://github.com/RegieSanJuan/snap-cli"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

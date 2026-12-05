@@ -1,0 +1,11 @@
+# Changelog
+
+This file records notable changes to Snap CLI. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- Bootstrapped the three-member Rust workspace with the `snap-cli` executable, a private test kit, and a private `xtask` package.
+- Added `--help` and `--version` to the starter executable.
+- Added MIT and Apache-2.0 licenses, contributor and security guides, and toolchain and editor configuration.
