@@ -4,15 +4,37 @@ A standalone, Playwright-inspired Rust browser automation CLI built for AI codin
 
 ## Status
 
-Repository bootstrapped and planned. Implementation follows the phased roadmap in [PLAN.md](PLAN.md) and GitHub Milestones (`M0 Bootstrap` → `M4 Cross-Browser & Compat`).
+The workspace and starter executable are available. Browser automation follows the phased roadmap in [PLAN.md](PLAN.md) and GitHub Milestones (`M0 Bootstrap` → `M4 Cross-Browser & Compat`).
 
 ## Why Snap CLI
+
+Planned browser automation features include the following.
 
 - **Compact, token-efficient snapshots:** Accessibility tree enriched with interactive DOM metadata, monotonic `@eN` refs, `--interactive` / `--depth` / `--max-chars` bounds, and strict `--json` (`snap-cli/v1`) output.
 - **Verified action receipts:** Every `click`, `fill`, and `press` reports post-action effects (`url_before`/`url_after`, `value_after`, `changed`, `effects[]`), catches occluded targets (`OCCLUDED`), and supports `--expect-change`.
 - **Fail-fast refs:** Refs are monotonic and generation-scoped — never silently reused or guessed after navigation or SPA re-renders (`STALE_REF`, exit `5`).
 - **Isolated sessions, zero zombies:** Auto-spawned detached per-session daemon (`--session <name>`), hard deadlines on every IPC/CDP call, and escalating process-tree cleanup on `close` or daemon exit.
 - **Single binary:** Prebuilt binaries via GitHub Releases (`aarch64`/`x86_64` macOS, `x86_64`/`aarch64` Linux, `x86_64` Windows) and optional `cargo install snap-browser-cli` (installing `snap-cli`).
+
+## Build & Test
+
+Install Rust through [rustup](https://rustup.rs/). The repository selects stable Rust with `rustfmt` and `clippy`, and declares Rust 1.85 as the minimum supported version.
+
+From the repository root, build the workspace and try the starter CLI.
+
+```bash
+cargo build --workspace
+cargo run -p snap-browser-cli -- --help
+cargo run -p snap-browser-cli -- --version
+```
+
+Run the workspace checks before contributing. See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow.
+
+```bash
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
 
 ## Documentation
 

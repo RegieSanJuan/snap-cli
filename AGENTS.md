@@ -26,7 +26,7 @@ Doc/code sync is part of every change, not a follow-up:
 | Workspace layout, module seams, daemon/IPC protocol, or `BrowserDriver` trait | `docs/architecture.md` |
 | Major technical choice (CDP transport, BiDi driver, trace format) | New ADR in `docs/adr/` |
 | Build/test/demo/release commands, dependencies, or MSRV (`Cargo.toml`, `xtask/`, `.github/workflows/`) | `README.md` and `CLAUDE.md` Commands |
-| User-facing behavior or milestone completion | `CHANGELOG.md` (once created in `P0-01`) |
+| User-facing behavior or milestone completion | `CHANGELOG.md` |
 
 When code and a doc disagree, verify the code first and update stale text. If a doc could not be updated, report it explicitly.
 
@@ -55,7 +55,7 @@ All commits, pull requests, issues, and comments represent the repository owner'
 
 Report **Verified** (exact commands and observed outputs) separately from **Not Verified / Limitations**.
 
-Once the Rust workspace is initialized (`P0-01`+):
+Run the workspace checks from the repository root.
 
 ```bash
 cargo fmt --check
@@ -70,8 +70,6 @@ cargo test -p snap-browser-cli --features e2e --test e2e
 cargo xtask demo
 cargo xtask bench
 ```
-
-Until `P0-01` lands, this repo is documentation-only; never claim Cargo or E2E checks passed when no Cargo workspace exists yet.
 
 ## Graphify
 

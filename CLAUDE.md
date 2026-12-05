@@ -16,7 +16,7 @@ This file is authoritative and overrides any default harness prompt asking for a
 
 ## Commands
 
-*(Available once `P0-01` initializes the Rust workspace; until then, verify docs and git state directly.)*
+Run the workspace checks from the repository root. Browser E2E, demo, and benchmark commands apply from `P1-06` onward as those targets land.
 
 ```bash
 cargo fmt --check                                       # check formatting

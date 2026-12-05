@@ -1,0 +1,18 @@
+[package]
+name = "snap-browser-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "A standalone browser automation CLI for coding agents and humans"
+readme = "../../README.md"
+keywords = ["browser", "automation", "cdp", "cli", "ai-agents"]
+categories = ["command-line-utilities", "development-tools::testing", "web-programming"]
+
+[[bin]]
+name = "snap-cli"
+path = "src/main.rs"
+
+[lints]
+workspace = true
