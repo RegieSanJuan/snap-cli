@@ -132,7 +132,7 @@ snap-cli/                                   # repo root
 | `protocol` | `Request`, `Response`, `ErrorCode`, `write_frame`/`read_frame`, `PROTOCOL_VERSION` | 4-byte length-prefixed framing, 16 MiB cap, versioned serde, hello/token handshake |
 | `client` | `SessionClient::{connect, connect_or_spawn, call}` | socket paths, spawn lock, readiness pipe, stale reaping, client wall-clock cap |
 | `session` | `SessionDir::resolve`, `SessionState::{read,write}`, `DaemonLock::try_acquire`, `reap_stale`, `list` | OS state roots, macOS 104-byte `sun_path` fallback, perms (0700/0600, Windows ACL), pid/marker verification |
-| `platform` | `spawn_detached`, `ProcessTree::kill(grace)`, `configure_browser_child`, `install_self_job` | `setsid`, fd closing (`close_range`), `PR_SET_PDEATHSIG`, process groups, Windows creation flags & job objects |
+| `platform` | `spawn_detached`, `release_readiness_pipe`, `ProcessTree::{spawn, pid, root_exited, kill}` | `setsid`, descriptor inheritance, `PR_SET_PDEATHSIG`, process groups, Windows creation flags and per-browser Jobs |
 | `browser` | `discover`, `launch` → `LaunchedBrowser::shutdown(grace)` | per-OS search paths/registry, Chrome flags, `DevToolsActivePort` polling, version probe, profile cleanup retries |
 | `cdp` | `CdpConnection::connect`, `.attach_page`, `CdpSession::send::<M>(params, dl)`, `.events()` | WebSocket I/O, id correlation, flattened session multiplexing, tolerant decoding, late-reply dropping |
 | `driver` | `trait BrowserDriver`, `NodeHandle`, `RawTree`, `ElementState`, `Effects` | CDP target attach, generation tracking, AX/DOMSnapshot merge, hit-test occlusion, input dispatch, dialog auto-handling |
@@ -161,11 +161,11 @@ Key MVP CDP methods: `Target.{createTarget,attachToTarget(flatten:true),setDisco
   - macOS: `$TMPDIR/snap-cli` → `<root>/s/<hash12(name)>.sock` (fallback `/tmp/snap-cli-$UID` if `sun_path` > 100 bytes)
   - Windows: `%LOCALAPPDATA%\snap-cli` → `\\.\pipe\snap-cli-<hash12(userSID)>-<hash12(name)>`
 - **Connect-or-spawn:** (1) connect + `hello` (1 s cap); (2) acquire `spawn.lock` (bounded by deadline) and retry (1); (3) non-blocking `daemon.lock` — if acquired, daemon died → `reap_stale` (kill browser pid only if cmdline contains `--snap-cli-session=<name>`, remove stale socket/profile); if lock held, return `DAEMON_UNREACHABLE` (exit 9); (4) spawn detached `snap-cli __daemon`, read one JSON readiness line (`{"ready":true}` or `{"error":...}`), then connect.
-- **Process detachment & zero orphans:**
-  - POSIX: `setsid()`, close inherited fds ≥ 3, stdin `/dev/null`, private readiness pipe redirected to `/dev/null` after ready, stderr to rotated `daemon.log` (5 MiB cap). Never holds agent stdout/stderr (prevents AI tool pipe-EOF hangs). Browser child uses `process_group(0)` + Linux `PR_SET_PDEATHSIG(SIGKILL)` from main thread (`current_thread` tokio runtime) + marker flag `--snap-cli-session=<name>`.
-  - Windows: `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB` (fallback without breakaway + `detached:"partial"` warning), daemon installs its own `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` job object inherited by Chrome.
+- **Process detachment and browser containment** ([ADR 0003](docs/adr/0003-process-containment.md)):
+  - POSIX: `setsid()`, mark inherited fds ≥ 3 close-on-exec, stdin `/dev/null`, private readiness pipe redirected to `/dev/null` after ready, stderr to rotated `daemon.log` (5 MiB cap). Browser launch uses `process_group(0)`, Linux `PR_SET_PDEATHSIG(SIGKILL)` from the daemon main thread, and the marker flag `--snap-cli-session=<name>`.
+  - Windows: `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB` (retry on `ERROR_ACCESS_DENIED` without breakaway and report `detached:"partial"`). Start the browser suspended, assign it to a private `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job held by the daemon, then resume it.
 - **Hard timeouts:** Default `--timeout 15000` ms (`SNAP_TIMEOUT`); client wall-clock cap `deadline + 2 s` → `TIMEOUT` (exit 4). Internal caps: hello 1 s, `Browser.close` 2 s, teardown steps 2 s each, launch 20 s.
-- **Graceful teardown (`close`, idle 30 min default, signals, panic hook):** stop accepting → cancel in-flight → `Browser.close` (2 s) → `killpg(SIGTERM)` (2 s) → `killpg(SIGKILL)` (Windows: `TerminateJobObject`) → delete temp profile (5×200 ms retry) → unlink socket/state/token → exit 0.
+- **Graceful teardown (`close`, idle 30 min default, signals, panic hook):** stop accepting → cancel in-flight → `Browser.close` (2 s) → `ProcessTree::kill` with one absolute deadline for escalation and exit verification → delete temp profile (5×200 ms retry) → unlink socket/state/token → exit 0.
 
 ### 3.6 Snapshot, ref & action-receipt engine
 

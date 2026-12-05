@@ -33,7 +33,7 @@ Three-member Cargo workspace with **one published crate** (`crates/snap-cli/`), 
   - `src/protocol/` — 4-byte BE length-prefixed JSON-RPC 2.0 frames (16 MiB cap), `ErrorCode` → exit code
   - `src/client/` — 4-step connect-or-spawn, `spawn.lock` coordination, readiness pipe, client wall clock (`deadline + 2s`)
   - `src/session/` — session name validation, OS state paths, `0700`/`0600` perms, `daemon.lock`/`spawn.lock`, atomic `state.json`, marker-verified `reap_stale`
-  - `src/platform/` — isolated OS process code (`unsafe` allowed only here): POSIX `setsid` + fd close + `process_group(0)` + Linux `PR_SET_PDEATHSIG`; Windows breakaway + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+  - `src/platform/` — daemon detachment, readiness pipe and browser containment. `ProcessTree::spawn` owns creation and containment ordering. `ProcessTree::kill` takes one absolute deadline ([ADR 0003](adr/0003-process-containment.md)).
   - `src/browser/` — system Chrome/Chromium/Edge/Brave discovery, `--browser-path`/`SNAP_BROWSER_PATH`, isolated profile launch, `DevToolsActivePort` polling, escalating shutdown
   - `src/cdp/` — lean custom CDP client over `tokio-tungstenite` behind an internal `Transport` seam, flattened sessions, per-call `Deadline`, tolerant decoding ([ADR 0001](adr/0001-cdp-client.md), [ADR 0002](adr/0002-cdp-transport.md))
   - `src/driver/` — driver-neutral `BrowserDriver` trait, `ChromiumDriver`, and test-only `FakeDriver`
@@ -48,9 +48,17 @@ Three-member Cargo workspace with **one published crate** (`crates/snap-cli/`), 
 2. **Hard deadlines everywhere:** Every IPC call, CDP call, wait, and teardown step is deadline-bounded (`--timeout 15000` default; client enforces `deadline + 2s` wall clock).
 3. **Strict driver seam:** No CDP types cross `src/driver/`. Engine logic is unit-tested against `FakeDriver` and ready for Phase 4 `BiDiDriver`.
 4. **No silent ref guessing:** Monotonic `@eN` refs are never reused within a session. Old generation or detached nodes fail fast with `STALE_REF` (exit `5`).
-5. **No inherited stdio or orphan browsers:** Daemons detach cleanly (`setsid` / Windows breakaway) and close inherited fds so AI agent tool runners never hang waiting for pipe EOF. Browser children carry `--snap-cli-session=<name>` for safe reaping.
+5. **Detached daemon stdio and browser cleanup:** The daemon releases the caller's stdio pipes, and browser roots carry `--snap-cli-session=<name>` for marker-verified stale reaping after a crash.
 6. **Secret hygiene:** `fill <target> -` reads from stdin; password inputs mask values as `••••` in snapshots and receipts; `0700`/`0600` Unix perms and current-user-SID Windows pipe DACL + 128-bit session token.
 7. **Safety lints:** Workspace sets `unsafe_code = "deny"` with a module-level `allow` strictly confined to `src/platform/`.
+
+### Process lifecycle
+
+- `spawn_detached` supplies null stdin, a private stdout readiness pipe, and the opened daemon log as stderr. The client owns the readiness-read deadline. Once the listener is bound, the daemon calls `release_readiness_pipe` before spawning the browser or starting other stdout writers. It sends one short line and redirects stdout to the null device, giving the client EOF while the daemon stays alive.
+- Unix daemon launch uses `setsid` and marks descriptors above stderr close-on-exec. This preserves the spawn error pipe until exec and releases it at exec. Linux uses `close_range` when available. The portable fallback sweeps the current descriptor range and also covers existing descriptors above a lowered soft limit.
+- Unix browser roots start in their own process group. The daemon main thread must call `ProcessTree::spawn` on Linux because `PR_SET_PDEATHSIG(SIGKILL)` follows the spawning thread. The child checks its parent immediately after arming the signal. This mechanism covers the browser root. macOS has no equivalent parent-death signal, so crash recovery uses the marker-verified stale reaper.
+- Windows detaches with `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB`. If breakaway fails with `ERROR_ACCESS_DENIED`, it retries without breakaway and returns `Detachment::Partial` for the client to surface as `detached:"partial"`. The client clears inheritance on its original standard handles before spawn. Other handles must be opened non-inheritable. Each browser starts suspended, is assigned to its own private kill-on-close Job, then resumes.
+- After the caller attempts `Browser.close`, Unix sends `SIGTERM`, reserves at least half the remaining budget for `SIGKILL` and exit verification, and pins the process-group ID by keeping the root unreaped through the last signal. Windows calls `TerminateJobObject` and checks the Job's active process count. A due deadline still permits a hard-kill request without waiting. `Incomplete` leaves the caller free to retry verification with the same tree. Unix reports `Incomplete` if zombies or a reused group ID prevent confirmation after the root is reaped.
 
 ## 4. MVP CLI Surface & Exit Codes
 
