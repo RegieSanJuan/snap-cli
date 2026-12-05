@@ -9,3 +9,6 @@ This file records notable changes to Snap CLI. The format follows [Keep a Change
 - Bootstrapped the three-member Rust workspace with the `snap-cli` executable, a private test kit, and a private `xtask` package.
 - Added `--help` and `--version` to the starter executable.
 - Added MIT and Apache-2.0 licenses, contributor and security guides, and toolchain and editor configuration.
+- Added baseline CI on Linux, macOS, and Windows, `cargo-deny` checks, and Dependabot updates (P0-02).
+- Added issue and pull request templates and the documentation skeleton (P0-03).
+- Recorded the CDP client and transport decisions and three-platform spike results in [ADR 0001](docs/adr/0001-cdp-client.md) and [ADR 0002](docs/adr/0002-cdp-transport.md) (P0-04).

@@ -29,12 +29,16 @@ cargo run -p snap-browser-cli -- --version
 ```
 
 Run the workspace checks before contributing. See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow.
+Install `cargo-deny` with `cargo install --locked cargo-deny` if needed.
 
 ```bash
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo deny check
 ```
+
+CI checks formatting, runs the test matrix on Linux, macOS, and Windows, checks MSRV 1.85, and runs `cargo-deny`.
 
 ## Documentation
 

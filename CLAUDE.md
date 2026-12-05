@@ -22,6 +22,7 @@ Run the workspace checks from the repository root. Browser E2E, demo, and benchm
 cargo fmt --check                                       # check formatting
 cargo clippy --workspace --all-targets -- -D warnings   # lint with warnings denied
 cargo test --workspace                                  # fast unit & CLI contract tests (no browser)
+cargo deny check                                        # audit dependency advisories, licenses, bans, and sources
 cargo test -p snap-browser-cli --features e2e --test e2e  # real headless-Chromium E2E suite
 cargo xtask demo                                        # run offline demo form flow
 cargo xtask bench                                       # warm-session latency benchmark
