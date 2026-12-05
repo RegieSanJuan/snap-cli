@@ -70,9 +70,9 @@ def checked(value, action):
     return value
 
 
-def is_in_job(handle):
+def is_in_job(handle, job=None):
     result = w.BOOL()
-    checked(in_job(handle, None, ctypes.byref(result)), "IsProcessInJob")
+    checked(in_job(handle, job, ctypes.byref(result)), "IsProcessInJob")
     return bool(result.value)
 
 
@@ -122,6 +122,9 @@ class Job:
 
     def close(self):
         _winapi.CloseHandle(self.handle)
+
+    def contains(self, process):
+        return is_in_job(process.handle, self.handle)
 
     def members(self):
         result = JobPids()

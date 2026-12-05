@@ -8,6 +8,7 @@ import platform
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,7 @@ ROOT = Path(__file__).resolve().parent
 PYTHON = [sys.executable, "-B", "-u", str(Path(__file__).resolve())]
 STARTUP = 40
 TEARDOWN = 6
+PROFILE_CLEANUP = 3
 
 
 def elapsed(start):
@@ -108,11 +110,44 @@ def version(chrome):
 
 def cdp(mode, profile):
     output = run_command(["node", str(ROOT / "cdp.mjs"), mode, str(profile)], 34)
+    if mode == "close":
+        events = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+        outcomes = [row for row in events if row.get("method") == "Browser.close"]
+        require(len(outcomes) == 1, "Browser.close did not record exactly one outcome")
+        outcome = outcomes[0]
+        require(outcome["event"] == "cdp_transport_disconnect"
+                or (outcome["event"] == "cdp_reply" and outcome["ok"]),
+                "Browser.close did not reply successfully or disconnect")
+        return outcome["event"]
     for line in output.splitlines():
         if line.startswith('{"event":"cdp_pids"'):
             return json.loads(line)["processes"]
-    require(mode == "close", "Chrome's CDP PID inventory is missing")
-    return []
+    raise RuntimeError("Chrome's CDP PID inventory is missing")
+
+
+def reconcile_job_members(job, root_pid, processes):
+    members = set(job.members())
+    report("job_membership_sample", root_pid=root_pid, pids=sorted(members))
+    require(root_pid in members, f"Chrome root {root_pid} missing from Job Object")
+    for pid in sorted({row["pid"] for row in processes} - members):
+        # The CDP and Job snapshots are sequential, so a renderer can exit between them.
+        try:
+            process = native.Process(pid)
+        except OSError as error:
+            report("cdp_pid_missing_from_job_snapshot", pid=pid, winerror=error.winerror)
+            if error.winerror != 87:
+                raise
+            continue
+        try:
+            in_job = job.contains(process)
+            code = process.poll()
+            report("cdp_pid_missing_from_job_snapshot", pid=pid, in_job=in_job, exit_code=code)
+            require(in_job or code is not None, f"live CDP PID {pid} outside the Job Object")
+            if in_job and code is None:
+                members.add(pid)
+        finally:
+            process.close()
+    return sorted(members)
 
 
 def controller(mode, work, chrome):
@@ -161,18 +196,20 @@ def controller(mode, work, chrome):
             processes = cdp("ax" if mode == "websocket" else "live", profile)
             root = next(p["pid"] for p in processes if p["type"] == "browser")
             require(root == browser.pid, f"CDP browser PID {root} differs from spawned PID {browser.pid}")
-        members = job.members() if job else []
+        members = reconcile_job_members(job, browser.pid, processes) if job else []
         require(browser.poll() is None, f"Chrome exited before teardown: {browser.poll()}")
         publish(work / "ready.json", dict(pid=browser.pid, job_members=members, cdp_pids=processes,
                                          ready_ms_from_spawn=elapsed(started)))
+        report("close_request_wait", pid=browser.pid, job_held=job is not None, deadline_s=50)
         until(lambda: (work / "close").exists(), 50, "controller close command")
         closing = time.monotonic()
         if pipe:
             report("close_requested", action="close both controller pipe descriptors")
             pipe.close("write", "read")
+            close_outcome = "pipe_closed"
         else:
             report("close_requested", action="Browser.close")
-            cdp("close", profile)
+            close_outcome = cdp("close", profile)
         try:
             exit_code = browser.wait(timeout=TEARDOWN)
         except (TimeoutError, subprocess.TimeoutExpired):
@@ -183,6 +220,10 @@ def controller(mode, work, chrome):
         require(exit_code == 0, f"Chrome returned {exit_code} during normal close")
         if job:
             report("job_members_before_close", pids=job.members())
+        proof = dict(pid=browser.pid, code=exit_code, close_outcome=close_outcome,
+                     job_held=job is not None)
+        publish(work / "close-proof.json", proof)
+        report("close_proof_published", **proof)
     finally:
         if pipe:
             pipe.close("read", "write", "chrome_read", "chrome_write")
@@ -190,6 +231,7 @@ def controller(mode, work, chrome):
             report("chrome_last_exit_status", pid=browser.pid, code=browser.poll())
         if WIN:
             if job:
+                report("job_release", root_exit_code=browser.poll() if browser else None)
                 job.close()
             if browser:
                 try:
@@ -231,16 +273,14 @@ def wait_for_death(tree, handles, seconds, started):
 
 
 def open_job_members(ready, handles):
-    expected = {process["pid"] for process in ready["cdp_pids"]}
-    reported = set(ready["job_members"])
-    require(expected <= reported, f"CDP PIDs outside the Job Object: {sorted(expected - reported)}")
-    for pid in sorted(reported):
+    for pid in ready["job_members"]:
         try:
             handles.append(native.Process(pid))
         except OSError as error:
+            report("job_member_handle_open_failed", pid=pid, winerror=error.winerror)
             if error.winerror != 87 or pid == ready["pid"]:
                 raise
-            report("job_member_exited_before_handle_open", pid=pid, winerror=error.winerror)
+    report("job_member_handles_opened", pids=[handle.pid for handle in handles])
 
 
 def kill_controller(parent):
@@ -297,9 +337,16 @@ def browser_probe(mode, chrome, work):
         started = time.monotonic()
         if mode in {"websocket", "pipe-close"}:
             (work / "close").touch()
+            report("observer_close_requested", pid=ready["pid"], controller_pid=parent.pid)
             code = parent.wait(timeout=15)
             report("controller_exit", code=code, elapsed_ms=elapsed(started))
             require(code == 0, f"controller returned {code} during normal close")
+            proof = read(work / "close-proof.json")
+            expected = {"cdp_reply", "cdp_transport_disconnect"} if mode == "websocket" else {"pipe_closed"}
+            require(proof and proof["pid"] == ready["pid"] and proof["code"] == 0
+                    and proof["job_held"] == WIN and proof["close_outcome"] in expected,
+                    "controller did not prove the expected close and zero root exit before cleanup")
+            report("observer_close_proof", **proof)
         else:
             code = kill_controller(parent)
             report("controller_exit", code=code, elapsed_ms=elapsed(started))
@@ -315,6 +362,9 @@ def browser_probe(mode, chrome, work):
                exited_observations=exits,
                exit_status_note=None if WIN else "raw wait_status only meaningful for Linux zombies")
         require(dead, "live Chrome processes survived the teardown deadline before emergency cleanup")
+    except Exception as error:
+        report("browser_probe_error", error=str(error))
+        raise
     finally:
         try:
             if parent.poll() is None:
@@ -435,6 +485,46 @@ def suite():
             sys.stdout = original
 
 
+def cleanup_work(work):
+    def remove_error(operation, path, exc_info):
+        error = exc_info[1]
+        if isinstance(error, FileNotFoundError):
+            return
+        if WIN and isinstance(error, PermissionError) and operation in (os.unlink, os.rmdir):
+            try:
+                attributes = os.lstat(path).st_file_attributes
+                if (attributes & stat.FILE_ATTRIBUTE_READONLY
+                        and not attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                    os.chmod(path, stat.S_IWRITE)
+                    operation(path)
+                    return
+            except FileNotFoundError:
+                return
+        raise error
+
+    started = time.monotonic()
+    deadline = started + PROFILE_CLEANUP
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            shutil.rmtree(work, onerror=remove_error)
+            if attempts > 1:
+                report("profile_cleanup_recovered", path=str(work), attempts=attempts,
+                       elapsed_ms=elapsed(started))
+            return
+        except OSError as error:
+            remaining = deadline - time.monotonic()
+            if not WIN or getattr(error, "winerror", None) not in {5, 32, 33} or remaining <= 0:
+                raise
+            if attempts == 1:
+                report("profile_cleanup_retry", path=str(work), error=str(error),
+                       deadline_s=PROFILE_CLEANUP)
+            time.sleep(min(0.05, remaining))
+            if time.monotonic() >= deadline:
+                raise
+
+
 def run_suite():
     report("environment", os=platform.platform(), version=platform.version(), machine=platform.machine(),
            python=sys.version, image_os=os.environ.get("ImageOS"), image_version=os.environ.get("ImageVersion"))
@@ -464,17 +554,24 @@ def run_suite():
     for mode in modes:
         report("probe_start", name=mode)
         started = time.monotonic()
+        work = None
+        result[mode] = "fail"
         try:
-            with tempfile.TemporaryDirectory(prefix=f"snap-spike-{mode}-") as temporary:
-                work = Path(temporary).resolve()
-                if mode == "detach":
-                    detached_probe(work)
-                else:
-                    browser_probe(mode, chrome, work)
+            work = Path(tempfile.mkdtemp(prefix=f"snap-spike-{mode}-"))
+            if mode == "detach":
+                detached_probe(work.resolve())
+            else:
+                browser_probe(mode, chrome, work.resolve())
             result[mode] = "pass"
         except Exception as error:
             report("probe_failed", name=mode, error=str(error))
-            result[mode] = "fail"
+        finally:
+            if work is not None:
+                try:
+                    cleanup_work(work)
+                except OSError as error:
+                    report("profile_cleanup_failed", name=mode, path=str(work), error=str(error))
+                    result[mode] = "fail"
         report("probe_end", name=mode, result=result[mode], elapsed_ms=elapsed(started))
     exit_code = int("fail" in result.values())
     report("summary", results=result, exit_code=exit_code)
