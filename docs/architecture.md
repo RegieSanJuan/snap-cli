@@ -35,7 +35,7 @@ Three-member Cargo workspace with **one published crate** (`crates/snap-cli/`), 
   - `src/session/` — session name validation, OS state paths, `0700`/`0600` perms, `daemon.lock`/`spawn.lock`, atomic `state.json`, marker-verified `reap_stale`
   - `src/platform/` — isolated OS process code (`unsafe` allowed only here): POSIX `setsid` + fd close + `process_group(0)` + Linux `PR_SET_PDEATHSIG`; Windows breakaway + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
   - `src/browser/` — system Chrome/Chromium/Edge/Brave discovery, `--browser-path`/`SNAP_BROWSER_PATH`, isolated profile launch, `DevToolsActivePort` polling, escalating shutdown
-  - `src/cdp/` — lean custom CDP client over `tokio-tungstenite` behind an internal `Transport` seam, flattened sessions, per-call `Deadline`, tolerant decoding
+  - `src/cdp/` — lean custom CDP client over `tokio-tungstenite` behind an internal `Transport` seam, flattened sessions, per-call `Deadline`, tolerant decoding ([ADR 0001](adr/0001-cdp-client.md), [ADR 0002](adr/0002-cdp-transport.md))
   - `src/driver/` — driver-neutral `BrowserDriver` trait, `ChromiumDriver`, and test-only `FakeDriver`
   - `src/engine/` — snapshot collapsing/filtering/text+JSON rendering, monotonic `RefRegistry`, actionability retry loop, structured `Receipt`/`Effects`, `wait` predicates, keyboard chord parser
   - `src/daemon/` — `tokio` `current_thread` runtime, hello/token/peer-cred auth, single-flight FIFO executor, disconnect cancellation, idle timer (30 min), ordered teardown + panic hook
