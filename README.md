@@ -42,6 +42,15 @@ CI checks formatting, runs the test matrix on Linux, macOS, and Windows, checks 
 
 The platform layer uses `libc` on Unix and `windows-sys` on Windows. Run the scoped process lifecycle tests with `cargo test -p snap-browser-cli platform::`. These tests launch Rust helper processes and require no installed browser.
 
+Run the real browser lifecycle probe with a supported browser installed.
+
+```bash
+cargo test -p snap-browser-cli browser::discover
+cargo test -p snap-browser-cli --features e2e --test e2e browser_launch -- --nocapture
+```
+
+The probe uses a fresh headless profile and a loopback WebSocket to verify startup, graceful close, process fallback, and profile cleanup. Set `SNAP_BROWSER_PATH` to select an executable. Verification jobs can set `SNAP_REQUIRE_BROWSER_E2E=1` to fail if no supported browser is found. The Rust WebSocket and JSON dependencies are only used by tests.
+
 ## Documentation
 
 - [PLAN.md](PLAN.md) — Phased roadmap, MVP `v0.1.0` contract, verification strategy, and release/crates.io checklist

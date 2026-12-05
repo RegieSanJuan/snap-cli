@@ -23,8 +23,9 @@ cargo fmt --check                                       # check formatting
 cargo clippy --workspace --all-targets -- -D warnings   # lint with warnings denied
 cargo test --workspace                                  # fast unit & CLI contract tests (no browser)
 cargo test -p snap-browser-cli platform::               # lifecycle tests for libc (Unix) and windows-sys (Windows)
+cargo test -p snap-browser-cli browser::discover         # browser discovery against file fixtures
 cargo deny check                                        # audit dependency advisories, licenses, bans, and sources
-cargo test -p snap-browser-cli --features e2e --test e2e  # real headless-Chromium E2E suite
+cargo test -p snap-browser-cli --features e2e --test e2e browser_launch -- --nocapture  # real browser lifecycle probe
 cargo xtask demo                                        # run offline demo form flow
 cargo xtask bench                                       # warm-session latency benchmark
 ```

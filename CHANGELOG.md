@@ -13,3 +13,4 @@ This file records notable changes to Snap CLI. The format follows [Keep a Change
 - Added issue and pull request templates and the documentation skeleton (P0-03).
 - Recorded the CDP client and transport decisions and three-platform spike results in [ADR 0001](docs/adr/0001-cdp-client.md) and [ADR 0002](docs/adr/0002-cdp-transport.md) (P0-04).
 - Added the platform layer for detached daemon startup, private readiness pipes, and deadline-bounded browser teardown. Added process lifecycle tests to the existing three-OS test matrix (P1-04).
+- Added Chrome, Chromium, Edge, and Brave discovery, isolated profile launch, and bounded shutdown with a graceful-close callback and profile cleanup (P1-06).

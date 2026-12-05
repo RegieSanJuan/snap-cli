@@ -133,7 +133,7 @@ snap-cli/                                   # repo root
 | `client` | `SessionClient::{connect, connect_or_spawn, call}` | socket paths, spawn lock, readiness pipe, stale reaping, client wall-clock cap |
 | `session` | `SessionDir::resolve`, `SessionState::{read,write}`, `DaemonLock::try_acquire`, `reap_stale`, `list` | OS state roots, macOS 104-byte `sun_path` fallback, perms (0700/0600, Windows ACL), pid/marker verification |
 | `platform` | `spawn_detached`, `release_readiness_pipe`, `ProcessTree::{spawn, pid, root_exited, kill}` | `setsid`, descriptor inheritance, `PR_SET_PDEATHSIG`, process groups, Windows creation flags and per-browser Jobs |
-| `browser` | `discover`, `launch` → `LaunchedBrowser::shutdown(grace)` | per-OS search paths/registry, Chrome flags, `DevToolsActivePort` polling, version probe, profile cleanup retries |
+| `browser` | `discover`, `launch` → `LaunchedBrowser::shutdown(deadline, close)` | per-OS search paths/registry, Chrome flags, `DevToolsActivePort` polling, bounded CDP close callback, profile cleanup retries |
 | `cdp` | `CdpConnection::connect`, `.attach_page`, `CdpSession::send::<M>(params, dl)`, `.events()` | WebSocket I/O, id correlation, flattened session multiplexing, tolerant decoding, late-reply dropping |
 | `driver` | `trait BrowserDriver`, `NodeHandle`, `RawTree`, `ElementState`, `Effects` | CDP target attach, generation tracking, AX/DOMSnapshot merge, hit-test occlusion, input dispatch, dialog auto-handling |
 | `engine` | `Engine::<D>::{goto, snapshot, act, wait, screenshot, status}` | node collapsing, filters, monotonic ref registry, text grammar, actionability retry loop, receipt/effect computation, key chords |
