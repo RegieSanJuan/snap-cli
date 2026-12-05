@@ -1,0 +1,32 @@
+# Snap CLI (`snap-cli`)
+
+A standalone, Playwright-inspired Rust browser automation CLI built for AI coding agents and humans — with zero Node.js or Python runtime dependencies.
+
+## Status
+
+Repository bootstrapped and planned. Implementation follows the phased roadmap in [PLAN.md](PLAN.md) and GitHub Milestones (`M0 Bootstrap` → `M4 Cross-Browser & Compat`).
+
+## Why Snap CLI
+
+- **Compact, token-efficient snapshots:** Accessibility tree enriched with interactive DOM metadata, monotonic `@eN` refs, `--interactive` / `--depth` / `--max-chars` bounds, and strict `--json` (`snap-cli/v1`) output.
+- **Verified action receipts:** Every `click`, `fill`, and `press` reports post-action effects (`url_before`/`url_after`, `value_after`, `changed`, `effects[]`), catches occluded targets (`OCCLUDED`), and supports `--expect-change`.
+- **Fail-fast refs:** Refs are monotonic and generation-scoped — never silently reused or guessed after navigation or SPA re-renders (`STALE_REF`, exit `5`).
+- **Isolated sessions, zero zombies:** Auto-spawned detached per-session daemon (`--session <name>`), hard deadlines on every IPC/CDP call, and escalating process-tree cleanup on `close` or daemon exit.
+- **Single binary:** Prebuilt binaries via GitHub Releases (`aarch64`/`x86_64` macOS, `x86_64`/`aarch64` Linux, `x86_64` Windows) and optional `cargo install snap-browser-cli` (installing `snap-cli`).
+
+## Documentation
+
+- [PLAN.md](PLAN.md) — Phased roadmap, MVP `v0.1.0` contract, verification strategy, and release/crates.io checklist
+- [docs/architecture.md](docs/architecture.md) — Rust workspace layout, daemon/IPC protocol, CDP client, and `BrowserDriver` seam
+- [AGENTS.md](AGENTS.md) / [CLAUDE.md](CLAUDE.md) — Shared repository conventions for coding agents
+
+## License
+
+Licensed under either of:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

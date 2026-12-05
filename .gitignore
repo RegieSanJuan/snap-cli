@@ -1,0 +1,22 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Local environment & secrets
+.env
+.env.*
+
+# Private local agent instructions (shared rules stay in AGENTS.md and CLAUDE.md)
+AGENTS.local.md
+CLAUDE.local.md
+
+# Graphify (regenerable knowledge graph; rebuild via graphify)
+/graphify-out/
