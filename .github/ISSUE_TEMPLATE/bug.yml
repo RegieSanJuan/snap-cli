@@ -1,0 +1,57 @@
+name: Bug report
+description: Report a reproducible problem with Snap CLI.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Briefly describe what went wrong.
+    validations:
+      required: true
+  - type: input
+    id: phase-tier
+    attributes:
+      label: Phase and tier
+      description: Include the phase and tier if known.
+      placeholder: "phase:1, tier:T2"
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      value: |
+        - OS and version:
+        - CPU architecture:
+        - `snap-cli --version`:
+        - Browser executable path and version:
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include the exact commands and any fixture or page needed to reproduce the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: error
+    attributes:
+      label: Exit code and error output
+      description: Include the exit code and the sanitized error envelope if you used `--json`.
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification and logs
+      description: Include checks you ran, their results, and relevant log excerpts. Remove credentials, cookies, and tokens before posting.
