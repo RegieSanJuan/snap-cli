@@ -9,6 +9,7 @@ section of the [architecture guide](../architecture.md).
 | --- | --- | --- |
 | [0001-cdp-client.md](0001-cdp-client.md) | CDP client selection | Accepted |
 | [0002-cdp-transport.md](0002-cdp-transport.md) | CDP transport for launched browsers | Accepted |
+| [0003-process-containment.md](0003-process-containment.md) | Browser process containment and teardown | Accepted |
 
 ## Writing an ADR
 
