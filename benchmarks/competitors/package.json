@@ -1,0 +1,11 @@
+{
+  "name": "snap-cli-benchmark-competitors",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Pinned browser CLIs that the Snap CLI benchmark measures. Development only.",
+  "license": "(MIT OR Apache-2.0)",
+  "dependencies": {
+    "@playwright/cli": "0.1.27",
+    "agent-browser": "0.45.1"
+  }
+}

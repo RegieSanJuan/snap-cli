@@ -1,0 +1,7 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Freshness — Bench</title></head><body>
+<button onclick="setTimeout(function(){document.getElementById('out').textContent='UPDATED'},200)">Timer 200</button>
+<button onclick="setTimeout(function(){document.getElementById('out').textContent='UPDATED'},800)">Timer 800</button>
+<button onclick="fetch('/slow?ms=200').then(function(){document.getElementById('out').textContent='UPDATED'})">Fetch 200</button>
+<button onclick="fetch('/slow?ms=800').then(function(){document.getElementById('out').textContent='UPDATED'})">Fetch 800</button>
+<button onclick="fetch('/slow?ms=200&cache=no-store').then(function(){document.getElementById('out').textContent='UPDATED'})">Fetch 200 no-store</button>
+<p id="out">idle</p></body></html>

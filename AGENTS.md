@@ -8,13 +8,15 @@ Read the doc that owns your area before making changes:
 
 | Doc | Owns |
 | :--- | :--- |
-| [PLAN.md](PLAN.md) | Phased roadmap, settled design decisions, MVP contract, issue breakdown, release & `crates.io` plan |
+| [PLAN.md](PLAN.md) | Staged roadmap, settled decisions, launch contract, benchmark and metric definitions, gates, issue disposition, release & `crates.io` plan |
 | [docs/architecture.md](docs/architecture.md) | Rust workspace layout, module seams, IPC/daemon protocol, CDP layer, `BrowserDriver` trait, exit codes |
 | [README.md](README.md) | Quickstart, commands, installation, licensing |
 | [CLAUDE.md](CLAUDE.md) | Claude Code entry point, commands, and `graphify` query rules |
-| `docs/cli-reference.md` *(Phase 1)* | Exact flags, subcommands, and JSON output examples |
-| `docs/agents.md` *(Phase 1)* | Short agent usage guide (<120 lines) |
-| `docs/adr/` *(Phase 0+)* | Architecture decision records (CDP client, transport, trace interop) |
+| [docs/cli-reference.md](docs/cli-reference.md) | Exact flags, subcommands, failure classes, and exit codes (planned contract until the Core stage ships) |
+| [docs/agents.md](docs/agents.md) | Short agent usage guide (<120 lines) |
+| [benchmarks/README.md](benchmarks/README.md) | Running the benchmark, its scenarios, output files, record schema, and limits |
+| `docs/adr/` | Architecture decision records (CDP client, transport, containment, benchmark-first direction) |
+| `docs/research/` | Dated evidence reports. Changed only to correct an error or to record the decision they informed. |
 
 ## Living Documentation — Update the Owning Doc in the Same Change
 
@@ -25,6 +27,7 @@ Doc/code sync is part of every change, not a follow-up:
 | CLI subcommands, flags, env vars, JSON envelope, or exit codes (`src/cli/`, `src/protocol/`) | `docs/architecture.md`, `docs/cli-reference.md`, and `docs/schema/snap-cli-v1.json` (once created) |
 | Workspace layout, module seams, daemon/IPC protocol, or `BrowserDriver` trait | `docs/architecture.md` |
 | Major technical choice (CDP transport, BiDi driver, trace format) | New ADR in `docs/adr/` |
+| Benchmark scenarios, metrics, record fields, arms, or pinned competitor versions (`crates/snap-testkit/`, `xtask/`, `benchmarks/`) | `PLAN.md` §6, `benchmarks/README.md`, and `docs/architecture.md` §5 |
 | Build/test/demo/release commands, dependencies, or MSRV (`Cargo.toml`, `xtask/`, `.github/workflows/`) | `README.md` and `CLAUDE.md` Commands |
 | User-facing behavior or milestone completion | `CHANGELOG.md` |
 
@@ -37,7 +40,9 @@ When code and a doc disagree, verify the code first and update stale text. If a 
 - **Strict module seams:** Keep CDP types inside `src/cdp/` and `src/driver/chromium/`. Keep `src/engine/` driver-neutral and testable via `FakeDriver`.
 - **Unsafe isolation:** Workspace sets `unsafe_code = "deny"`; `#[allow(unsafe_code)]` is permitted only inside `src/platform/` with safety comments.
 - **No unbounded waits:** Every IPC call, CDP call, wait predicate, and teardown step takes an explicit `Deadline`.
-- **No silent ref guessing:** Never auto-heal a stale `@eN` ref by searching by role/name — fail fast with `STALE_REF` (exit `5`).
+- **No silent ref guessing:** Never auto-heal a stale ref by searching by role/name — fail fast with `STALE_REF` (exit `5`).
+- **Benchmark before product:** Do not start a roadmap stage before the gate in front of it has passed (`PLAN.md` §7). The benchmark stays tool-neutral: scenarios never name a tool, and every tool is reached through `ToolAdapter`.
+- **Benchmark tooling is not a runtime dependency:** Competitor CLIs are installed with npm for measurement only. Nothing under `benchmarks/`, `crates/snap-testkit/`, or `xtask/` is linked into `snap-cli`.
 - **Base-branch protection:** Never commit directly to `main` during feature/issue work; work on a feature branch off `origin/main` (e.g., `feat/p0-01-workspace-skeleton`).
 
 ## Security & Privacy
@@ -63,12 +68,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-For browser integration and release verification (`P1-06`+):
+For browser integration and benchmark verification:
 
 ```bash
 cargo test -p snap-browser-cli --features e2e --test e2e
-cargo xtask demo
-cargo xtask bench
+npm ci --prefix benchmarks/competitors
+cargo xtask bench --browser <path>
 ```
 
 ## Graphify

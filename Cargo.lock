@@ -243,6 +243,9 @@ dependencies = [
 [[package]]
 name = "snap-testkit"
 version = "0.0.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "syn"
@@ -321,6 +324,10 @@ dependencies = [
 [[package]]
 name = "xtask"
 version = "0.0.0"
+dependencies = [
+ "serde_json",
+ "snap-testkit",
+]
 
 [[package]]
 name = "zmij"

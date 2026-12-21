@@ -1,0 +1,9 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Frames — Bench</title></head><body>
+<h1>Frames and shadow DOM</h1>
+<div id="open-host"></div><div id="closed-host"></div>
+<iframe title="Level one" src="/inner.html" width="400" height="200"></iframe>
+<iframe title="Other origin" src="http://localhost:{{PORT}}/xo.html" width="400" height="80"></iframe>
+<script>
+var o=document.getElementById('open-host').attachShadow({mode:'open'});o.innerHTML='<button onclick="this.textContent+=\' clicked\'">Open shadow button</button>';
+var c=document.getElementById('closed-host').attachShadow({mode:'closed'});c.innerHTML='<button onclick="this.textContent+=\' clicked\'">Closed shadow button</button>';
+</script></body></html>

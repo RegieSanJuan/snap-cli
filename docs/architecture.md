@@ -1,6 +1,8 @@
 # Snap CLI Architecture
 
-Authoritative technical architecture for **Snap CLI** (published crate `snap-browser-cli`, binary `[[bin]] name = "snap-cli"`). Product roadmap, milestones, and issue breakdown live in [PLAN.md](../PLAN.md).
+Authoritative technical architecture for **Snap CLI** (published crate `snap-browser-cli`, binary `[[bin]] name = "snap-cli"`). Product roadmap, gates, and issue breakdown live in [PLAN.md](../PLAN.md). The direction is recorded in [ADR 0004](adr/0004-benchmark-first-direction.md).
+
+On `main`, `platform` and `browser` are implemented. The other `snap-cli` modules below are the planned design for the Core stage. The benchmark in §5 is implemented.
 
 ## 1. Runtime Topology
 
@@ -39,15 +41,15 @@ Three-member Cargo workspace with **one published crate** (`crates/snap-cli/`), 
   - `src/driver/` — driver-neutral `BrowserDriver` trait, `ChromiumDriver`, and test-only `FakeDriver`
   - `src/engine/` — snapshot collapsing/filtering/text+JSON rendering, monotonic `RefRegistry`, actionability retry loop, structured `Receipt`/`Effects`, `wait` predicates, keyboard chord parser
   - `src/daemon/` — `tokio` `current_thread` runtime, hello/token/peer-cred auth, single-flight FIFO executor, disconnect cancellation, idle timer (30 min), ordered teardown + panic hook
-- `crates/snap-testkit/` (`publish = false`) — offline HTML fixtures (`signup.html`, `traps.html`, `spa.html`, `slow.html`), ephemeral localhost `FixtureServer`, and cross-platform orphan-process assertions
-- `xtask/` (`publish = false`) — `cargo xtask demo | bench | e2e`
+- `crates/snap-testkit/` (`publish = false`) — offline HTML fixtures, the loopback `FixtureServer`, the deadline-bounded process runner, tool adapters, benchmark scenarios, raw result records, and reports (§5)
+- `xtask/` (`publish = false`) — `cargo xtask bench | bench-report | bench-compare | fixtures`
 
 ## 3. Core Invariants
 
 1. **No Node.js or Python runtime** for built-in commands.
 2. **Hard deadlines everywhere:** Every IPC call, CDP call, wait, and teardown step is deadline-bounded (`--timeout 15000` default; client enforces `deadline + 2s` wall clock).
-3. **Strict driver seam:** No CDP types cross `src/driver/`. Engine logic is unit-tested against `FakeDriver` and ready for Phase 4 `BiDiDriver`.
-4. **No silent ref guessing:** Monotonic `@eN` refs are never reused within a session. Old generation or detached nodes fail fast with `STALE_REF` (exit `5`).
+3. **Strict driver seam:** No CDP types cross `src/driver/`. Engine logic is unit-tested against `FakeDriver`. A second production driver is out of scope until one is funded.
+4. **No silent ref guessing:** Refs (`e12`, and `f1e3` inside a frame) are never reused within a session. A ref whose element or document was replaced fails fast with `STALE_REF` (exit `5`). It is never re-resolved by role and name.
 5. **Detached daemon stdio and browser cleanup:** The daemon releases the caller's stdio pipes, and browser roots carry `--snap-cli-session=<name>` for marker-verified stale reaping after a crash.
 6. **Secret hygiene:** `fill <target> -` reads from stdin; password inputs mask values as `••••` in snapshots and receipts; `0700`/`0600` Unix perms and current-user-SID Windows pipe DACL + 128-bit session token.
 7. **Safety lints:** Workspace sets `unsafe_code = "deny"` with a module-level `allow` strictly confined to `src/platform/`.
@@ -69,19 +71,61 @@ Three-member Cargo workspace with **one published crate** (`crates/snap-cli/`), 
 - In `LaunchedBrowser::shutdown`, the async callback and the subsequent root-exit observation share the first third of the remaining budget, capped at two seconds. The caller enforces that sub-deadline for CDP I/O. `ProcessTree::kill` can use up to twice that phase length from shutdown entry, and profile removal can use the remainder of the original shutdown deadline. Root-exit polling, process teardown, and profile removal block the polling thread. Before polling shutdown on the daemon’s single-threaded runtime, stop accepting requests and drain or cancel in-flight work. The production CDP connection and version query land in P1-07.
 - Shutdown reports close, process, and profile results independently. It removes the profile after containment confirms exit, with up to five 200 ms retries for transient Windows locks. If cleanup remains incomplete, the daemon can retry explicit shutdown or hand off to marker-verified stale-state recovery. `Drop` is a best-effort backstop with an immediate kill and exit check. It can leave a profile behind, so normal daemon teardown must call explicit shutdown.
 
-## 4. MVP CLI Surface & Exit Codes
+## 4. Planned CLI Surface & Exit Codes
 
-10 MVP commands: `open`, `goto` (auto-starts default session if absent), `snapshot`, `click`, `fill`, `press`, `wait`, `screenshot`, `status`, `close`. Global flags: `--session` (`SNAP_SESSION`), `--json` (`SNAP_JSON=1`), `--timeout` (`SNAP_TIMEOUT`), `-v`/`--verbose` (`SNAP_LOG=debug`). Targets accept `@eN` refs and `css=<selector>` escape hatches.
+[PLAN.md §4](../PLAN.md#4-launch-cli-contract) is the contract. Command names, flags, session syntax, and ref grammar follow Playwright CLI. Output is Snap CLI's own.
 
-| Exit | Error codes |
-|---|---|
-| `0` | Success (also `status`/`close` on absent session) |
-| `1` | `INTERNAL` |
-| `2` | `USAGE` |
-| `3` | `BROWSER_NOT_FOUND`, `BROWSER_LAUNCH_FAILED`, `BROWSER_CRASHED` |
-| `4` | `TIMEOUT` |
-| `5` | `STALE_REF`, `REF_NOT_FOUND` |
-| `6` | `NOT_ACTIONABLE`, `OCCLUDED` |
-| `7` | `NO_EFFECT` (`--expect-change` only) |
-| `8` | `NAVIGATION_FAILED` |
-| `9` | `SESSION_NOT_FOUND`, `DAEMON_UNREACHABLE`, `PROTOCOL_MISMATCH` |
+- **Core commands:** `open`, `goto`, `snapshot`, `click`, `fill`, `check`, `press`, `eval`, `close`.
+- **Global flags:** `-s=<name>` or `--session` (`SNAP_SESSION`), `--json` (`SNAP_JSON=1`), `--timeout` (`SNAP_TIMEOUT`, default `15000`), `--settle` (`SNAP_SETTLE`, default `0`), `--max-chars` (`SNAP_MAX_CHARS`, default `12000`), `--mode` (`SNAP_MODE`, default `interact`).
+- **Settling:** an action waits for the navigation and requests it starts. `--settle <ms>` adds a fixed wait.
+- **Failures** carry a class, a code, a retry hint, and the observation.
+
+| Exit | Class | Error codes |
+|---|---|---|
+| `0` | — | Success |
+| `1` | `internal` | `INTERNAL` |
+| `2` | `usage` | `USAGE` |
+| `3` | `browser` | `BROWSER_NOT_FOUND`, `BROWSER_LAUNCH_FAILED`, `BROWSER_CRASHED` |
+| `4` | `timeout` | `TIMEOUT` |
+| `5` | `target` | `STALE_REF`, `REF_NOT_FOUND`, `INACCESSIBLE` |
+| `6` | `target` | `NOT_ACTIONABLE`, `OCCLUDED` |
+| `7` | `effect` | `NO_EFFECT` (`--expect-change` only) |
+| `8` | `navigation` | `NAVIGATION_FAILED`, `NETWORK_FAILED` |
+| `9` | `session` | `SESSION_NOT_FOUND`, `DAEMON_UNREACHABLE`, `PROTOCOL_MISMATCH` |
+| `10` | `policy` | `POLICY_DENIED` |
+| `11` | `unknown` | `UNKNOWN` |
+
+## 5. Benchmark
+
+The benchmark measures any browser CLI against offline fixtures and writes raw results. It is the instrument for every gate in [PLAN.md §7](../PLAN.md#7-gates). Nothing in it is linked into the `snap-cli` binary.
+
+```text
+cargo xtask bench
+      │  options, arm order, metadata.json
+      ▼
+┌───────────────┐  Op   ┌───────────────────┐  argv + env   ┌──────────────────────────┐
+│ scenario::*   │ ────▶ │ adapter::         │ ────────────▶ │ process::run (deadline)  │──▶ tool under test ──▶ browser
+│ (tool-neutral)│       │ ToolAdapter       │               │ kills the group on overrun│
+└──────┬────────┘       └───────────────────┘               └──────────────────────────┘
+       │ records                                   fixture::FixtureServer ◀── HTTP on 127.0.0.1 ── browser
+       ▼
+record::Recorder ──▶ results.jsonl, artifacts/ ──▶ report::Report ──▶ report.md
+```
+
+| Module in `snap-testkit` | Interface | Hides |
+|---|---|---|
+| `fixture` | `FixtureServer::start`, `.url(path)` | Embedded pages, the generated catalog page, the `/slow` endpoint, port templating, shutdown on drop |
+| `process` | `run(command, deadline) -> Outcome`, `ProcessTable::capture`, `kill_processes(pids)` | Process groups, kill at the deadline, pipes held open by descendants, `ps` parsing |
+| `adapter` | `trait ToolAdapter`, `Op`, `find_ref` | Each tool's command syntax, environment, ref notation, and how to find its daemon |
+| `scenario` | `Scenario::run(env, trials)` | The scripts for latency, flow, traps, freshness, frames, frozen page, and daemon kill, and which critical classes an observation matches |
+| `record` | `Recorder::write`, `read_records` | JSON Lines layout, artifact files |
+| `metrics`, `report` | `Summary`, `wilson_95`, `Report::from_records`, `repeatability` | Percentiles, intervals, tallies, Markdown tables |
+
+Rules the benchmark keeps:
+
+- **The adapter is the only seam.** Scenarios never name a tool. `PlaywrightCli` and `AgentBrowser` are the two adapters today, and Snap CLI is added as a third in the Core stage.
+- **Every command has a deadline.** A command that overruns is killed with its process group and recorded as a hang.
+- **Cleanup is scoped.** The benchmark signals only process IDs it recorded beneath a daemon it started. It matches nothing by name.
+- **Raw results come first.** Each command is appended to `results.jsonl` as it finishes. Reports are derived and can be rebuilt.
+- **Runs describe themselves.** `metadata.json` records the host, the browser path and version, each arm's version, settings and environment, trial counts, the arm order and its seed, and the harness commit.
+- **Process observation is Unix-only for now.** On other systems the cases that need it are recorded as skipped.

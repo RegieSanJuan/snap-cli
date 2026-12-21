@@ -1,0 +1,16 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Create account — Bench</title></head><body>
+<main><h1>Create account</h1>
+<form id="f" aria-label="Sign up" novalidate>
+<label>Email <input id="email" type="email" required></label>
+<label>Password <input id="pw" type="password" required></label>
+<label><input id="terms" type="checkbox"> I accept the terms</label>
+<button id="go" type="submit">Create account</button>
+<div id="err" role="alert"></div></form>
+<a href="/spa.html">Privacy policy</a></main>
+<script>
+document.getElementById('f').addEventListener('submit',e=>{e.preventDefault();
+const em=document.getElementById('email').value;
+if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(em)){document.getElementById('err').textContent='Enter a valid email address';return;}
+if(!document.getElementById('terms').checked){document.getElementById('err').textContent='Accept the terms';return;}
+document.querySelector('main').innerHTML='<h1>Welcome, '+em.split('@')[0]+'!</h1><button id="again">Start over</button>';});
+</script></body></html>

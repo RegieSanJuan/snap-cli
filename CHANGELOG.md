@@ -4,6 +4,10 @@ This file records notable changes to Snap CLI. The format follows [Keep a Change
 
 ## [Unreleased]
 
+### Changed
+
+- Replaced the phased roadmap with a benchmark-first plan: gates G0 to G4, a Playwright CLI command surface with Snap CLI structured output, event-driven settling, six launch capabilities, and a proposed disposition for every issue ([ADR 0004](docs/adr/0004-benchmark-first-direction.md)). The planned ref notation changes from `@eN` to `eN`. No shipped behavior changes.
+
 ### Added
 
 - Bootstrapped the three-member Rust workspace with the `snap-cli` executable, a private test kit, and a private `xtask` package.
@@ -15,3 +19,4 @@ This file records notable changes to Snap CLI. The format follows [Keep a Change
 - Added the platform layer for detached daemon startup, private readiness pipes, and deadline-bounded browser teardown. Added process lifecycle tests to the existing three-OS test matrix (P1-04).
 - Added Chrome, Chromium, Edge, and Brave discovery, isolated profile launch, and bounded shutdown with a graceful-close callback and profile cleanup (P1-06).
 - Kept failed browser launch cleanup within the caller’s wait budget and distinguished Windows Chrome and Chromium executables by product metadata.
+- Added a tool-neutral browser CLI benchmark: offline fixtures and a loopback fixture server, a deadline-bounded process runner with scoped cleanup, adapters for pinned `@playwright/cli` 0.1.27 and `agent-browser` 0.45.1, ten scenarios, raw JSON Lines results with run metadata, and `cargo xtask bench`, `bench-report`, `bench-compare`, and `fixtures`.
