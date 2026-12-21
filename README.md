@@ -8,7 +8,7 @@ A browser automation CLI for agent harnesses and CI, built benchmark-first. It a
 
 | Piece | State |
 |---|---|
-| Benchmark of Playwright CLI and `agent-browser` | Working on macOS. See [benchmarks/README.md](benchmarks/README.md). |
+| Benchmark of Playwright CLI and `agent-browser` | Working on macOS at smoke sample sizes. No gate run exists yet. See [benchmarks/README.md](benchmarks/README.md). |
 | Process containment and browser launch modules | Implemented and tested on Linux, macOS, and Windows |
 | CDP client | Implemented on an unmerged branch |
 | Browser commands | Planned. See [PLAN.md §4](PLAN.md#4-launch-cli-contract). |
@@ -18,7 +18,7 @@ A browser automation CLI for agent harnesses and CI, built benchmark-first. It a
 A review of the existing tools found that speed is rarely what users complain about. Their issue trackers are dominated by hangs, orphaned browsers, and install problems, and a local test reproduced a wrong-element click, a hang, and leaked processes. Snap CLI's bet is reliability under supervision. These are the launch goals. None is shipped behavior yet:
 
 - **Every command returns** within its timeout plus two seconds.
-- **A ref never moves.** A ref whose element was replaced fails as stale. It is not matched to a look-alike.
+- **A ref never moves.** A ref whose element was replaced fails as stale, even when the replacement looks identical.
 - **Failures are classified.** Each carries a class, a code, a retry hint, and what was observed, with a distinct exit code.
 - **Nothing is left behind** after `close`, or after a daemon dies.
 - **Secrets are redacted by default** in output, logs, and artifacts.
@@ -62,7 +62,7 @@ The probe uses a fresh headless profile and a loopback WebSocket to verify start
 
 ## Benchmark
 
-The benchmark compares browser CLIs on latency, post-action freshness, and critical failures. It needs Node.js and npm to install the pinned competitor tools. Snap CLI itself does not.
+The benchmark compares browser CLIs on latency, post-action freshness, and critical failures, and judges every trial against evidence from the page and the process table. It needs Node.js 22 or newer and npm to install the pinned competitor tools. Snap CLI itself does not.
 
 ```bash
 npm ci --prefix benchmarks/competitors

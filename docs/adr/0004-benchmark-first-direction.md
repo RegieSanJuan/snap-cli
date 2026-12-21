@@ -33,7 +33,8 @@ A review on 2026-12-21 tested those premises against the current tools. [The res
 3. **Use Playwright CLI's command surface.** Command names, flags, session syntax, and ref grammar follow Playwright CLI so that an agent can switch without a new skill file. Output is Snap CLI's own structured format.
 4. **Settle on events by default.** An action waits for the navigation and requests it starts. `--settle <ms>` adds a fixed wait for parity with Playwright CLI.
 5. **Launch with six capabilities** and defer feature breadth: policy modes, failure classification, frame-scoped refs, default redaction, WebSocket and SSE monitoring, and unattended operation.
-6. **Treat Rust as an implementation choice.** No claim of superiority rests on the language.
+6. **Treat Rust as an implementation choice.** No claim of superiority rests on the language. The production CLI, daemon, and CDP client stay standalone Rust with no external runtime. Development tooling, fixtures, tests, and the benchmark use whatever is simplest to maintain while staying reproducible and safe.
+7. **Hold refs to strict identity.** An action on any element other than the one a ref was issued for is a critical failure, including a click on a replacement that looks identical. The benchmark scores every tool this way.
 
 ## Consequences
 
@@ -43,3 +44,4 @@ A review on 2026-12-21 tested those premises against the current tools. [The res
 - The benchmark installs competitor CLIs with npm. That is development tooling. Snap CLI's built-in commands still need no Node.js or Python runtime.
 - Results so far come from one macOS machine with Edge. Gate G0 exists to test them on Linux with Chrome for Testing before anything is built on them.
 - The project chooses the benchmark's traps, which biases it toward failures it looked for. The fairness rules in [PLAN.md §6.2](../../PLAN.md#62-fairness-rules) limit this and do not remove it.
+- A benchmark result counts for a gate only when the benchmark itself accepts the run: intact records, pinned versions, a clean harness commit, and enough conclusive trials for every case. A trial without independent evidence is inconclusive and is never a pass.

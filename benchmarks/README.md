@@ -1,22 +1,23 @@
 # Browser CLI benchmark
 
-A tool-neutral benchmark of browser CLIs for coding agents. It drives each tool through the same scripted scenarios against offline fixtures and writes raw results. [PLAN.md §6](../PLAN.md#6-benchmark-and-metric-definitions) defines the metrics and fairness rules, and [PLAN.md §7](../PLAN.md#7-gates) defines the gates that read them.
+A tool-neutral benchmark of browser CLIs for coding agents. It drives each tool through the same scripted scenarios against offline fixtures, judges every trial against independent evidence, and writes raw results. [PLAN.md §6](../PLAN.md#6-benchmark-and-metric-definitions) defines the metrics, verdicts, and fairness rules, and [PLAN.md §7](../PLAN.md#7-gates) defines the gates that read them.
 
 The benchmark is development tooling. Nothing here is linked into `snap-cli`, and Snap CLI's built-in commands need no Node.js or Python.
 
 ## What it measures
 
-| Arm | Tool | Configuration |
+| Arm | Role | Configuration |
 |---|---|---|
-| `playwright-cli/default` | `@playwright/cli` | Defaults |
-| `playwright-cli/settle0` | `@playwright/cli` | `PLAYWRIGHT_MCP_TIMEOUT_SETTLE=0` |
-| `agent-browser/default` | `agent-browser` | Defaults |
+| `playwright-cli/default` | Primary | `@playwright/cli` with its defaults |
+| `playwright-cli/settle0` | Primary | `PLAYWRIGHT_MCP_TIMEOUT_SETTLE=0` |
+| `agent-browser/default` | Primary | `agent-browser` with its defaults |
+| `agent-browser/observe` | Reference | `--observe` on every action. Reported, never ranked. |
 
 Versions are pinned in [`competitors/package.json`](competitors/package.json) and its lockfile. Every arm drives the same browser executable.
 
 ## Set up
 
-You need Rust, Node.js 20 or newer with npm, and a Chromium-family browser.
+You need Rust, Node.js 22 or newer with npm, and a Chromium-family browser.
 
 ```bash
 npm ci --prefix benchmarks/competitors
@@ -26,92 +27,122 @@ This installs the pinned tools under `benchmarks/competitors/node_modules/`, whi
 
 ## Run
 
+`cargo xtask` is an alias defined in [`.cargo/config.toml`](../.cargo/config.toml).
+
 ```bash
-# A quick check of every default scenario, about five minutes
+# A quick check with small samples, about ten minutes
 cargo xtask bench --browser "/path/to/chrome"
 
 # Every scenario, including the slow lifecycle cases
 cargo xtask bench --browser "/path/to/chrome" --scenarios all
 
-# The sample sizes gate G0 requires. This takes hours.
-cargo xtask bench --browser "/path/to/chrome" --scenarios all --profile g0
+# A gate run: every scenario at the sample sizes gate G0 needs. This takes many hours.
+cargo xtask bench --browser "/path/to/chrome" --profile g0
 
-# Rebuild the tables from a result directory
+# Rebuild the tables from a run, and check whether it may count for the gate
 cargo xtask bench-report target/bench/<run>
+cargo xtask bench-report target/bench/<run> --gate
 
-# Check repeatability between two runs. Exits non-zero above 10% drift.
+# Gate check for repeatability. Fails above 10% drift, and fails if the two
+# runs are not eligible gate runs of the same experiment.
 cargo xtask bench-compare target/bench/<first> target/bench/<second>
+
+# Compare any two runs loosely, for exploration only
+cargo xtask bench-compare <first> <second> --exploratory
+
+# Finish cleaning up after an interrupted run
+cargo xtask bench-cleanup target/bench/<run>
 
 # Serve the fixtures for manual inspection
 cargo xtask fixtures
 ```
 
-`SNAP_BENCH_BROWSER` can replace `--browser`. Run `cargo xtask bench --help` for every option, including `--arms`, `--trials`, `--set <scenario>=<n>`, and `--deadline-ms`.
+`SNAP_BENCH_BROWSER` can replace `--browser`. Run `cargo xtask bench --help` for every option, including `--arms`, `--trials`, `--set <scenario>=<n>`, `--seed`, and `--ceiling-ms`. Choosing arms, scenarios, or trial counts by hand makes a `g0` run ineligible for the gate, and the run says so.
+
+Lifecycle scenarios kill a tool's daemon on purpose. Run gate profiles on a dedicated machine or runner.
 
 ## Scenarios
 
-| Name | Default | What it does |
+| Name | In the smoke default | What it does |
 |---|---|---|
 | `start` | Yes | Times the tool's version flag, which does no browser work |
-| `cold` | Yes | Opens a session with no daemon running, records memory, closes it, and counts surviving processes |
-| `warm` | Yes | Times `eval`, small and large `snapshot`, `click`, and `fill` on a warm session |
-| `flow` | Yes | Runs the seven-command sign-up flow from a cold start |
+| `cold` | Yes | Opens a session with no daemon running, records memory, closes it, and checks that no process or profile remains |
+| `warm` | Yes | Times `eval`, small and large `snapshot`, `click`, `fill`, `check`, `press`, and `goto` on a warm session. Each batch ends by checking the page's own counters. |
+| `flow` | Yes | Runs the seven-command sign-up flow from a cold start. It passes only when the page reports the accepted submission. |
 | `traps` | Yes | Occluded and disabled targets, a no-op, replaced elements, refs after navigation and `pushState`, a dialog |
-| `freshness` | Yes | Clicks a button that updates the page later, then checks whether the next command sees the update |
-| `frames` | Yes | Targets inside shadow roots, nested iframes, and a cross-origin iframe |
-| `parallel` | With `all` | Runs four sign-up flows in parallel sessions |
-| `frozen` | With `all` | Puts the page in an infinite loop, then runs `snapshot`, `eval`, `close`, and a reopen |
-| `daemon-kill` | With `all` | Kills the tool's daemon, runs one more command and a `close`, and counts surviving browser processes |
+| `freshness` | Yes | Triggers an update by timer, `fetch`, or navigation, then checks whether the next command sees it |
+| `frames` | Yes | Targets inside shadow roots, a cross-origin iframe, and frames nested five levels deep |
+| `parallel` | With `all` or `g0` | Runs four sign-up flows in parallel sessions |
+| `frozen` | With `all` or `g0` | Puts the page in an infinite loop, then runs `snapshot`, `eval`, `close`, and a reopen |
+| `daemon-kill` | With `all` or `g0` | Kills the tool's daemon, runs one more command, and counts what is left of the old browser |
 
 The smoke profile uses 1 to 10 trials per scenario. It shows that a behavior exists. It is too small to quote as a rate.
 
+## How a trial is judged
+
+Every trial ends as **pass**, **fail**, or **inconclusive**.
+
+- **Evidence comes from outside the tool.** A fixture page opened for a trial records every click, input, and handler call, with its frame, and hands the log to the fixture server when the harness asks. Process evidence comes from the process table. A tool's exit status alone never proves that something happened.
+- **A failed setup is inconclusive.** If a precondition fails, or the page cannot be read, the trial is recorded as inconclusive with the reason. It is never counted as a pass and never dropped.
+- **A hang is a failure wherever it happens.** A command that outlives the tool's own stated timeout by more than two seconds, runs past 60 seconds where none is stated, or leaves the caller's pipes open after it exits fails its trial.
+- **Critical classes** are attached to a failure where they apply: wrong target, false success, hang, leak, and unrecoverable session. A click that lands on a replacement of the element a ref was issued for is a wrong target even when the replacement looks identical. It is also tagged `retargeted`.
+
 ## Output
 
-Each run writes a directory, by default `target/bench/<UTC time>/`:
+Each run creates a new directory, by default `target/bench/<UTC time>-<run id>/`. A run never writes into an existing directory.
 
 | File | Contents |
 |---|---|
-| `metadata.json` | Record schema, host, browser path and version, each arm's version, settings and environment, trial counts, arm order and its seed, harness commit |
-| `results.jsonl` | One JSON object per line, appended as each command finishes |
+| `metadata.json` | Record schema, gate eligibility and the reasons against it, host, CPU, Node version, browser path, version and hash, each arm's version, pin, settings and environment, lockfile hash, trial counts, arm order and its seed, harness commit |
+| `results.jsonl` | One JSON object per line, appended as each command finishes. Every line carries the schema and a sequence number. |
 | `artifacts/<arm>/<label>.txt` | The first raw output captured for each measured operation |
 | `report.md` | Tables derived from `results.jsonl` |
-| `work/<arm>/` | The directory the tool ran in. Tools may leave their own files here. |
 
-Record types in `results.jsonl`, schema `snap-bench/v1`:
+Record types in `results.jsonl`, schema `snap-bench/v2`:
 
 | `type` | Written | Key fields |
 |---|---|---|
-| `command` | For every command run | `arm`, `scenario`, `session`, `op`, `label` (set when the command is a latency sample), `wall_ms`, `exit`, `timed_out`, `stdio_held_open`, `stdout_bytes`, `stderr_bytes` |
-| `trial` | Once per trial of a reliability or flow case | `arm`, `scenario`, `case`, `trial`, `critical` (the critical failure classes the observation matches), `observed` |
-| `skipped` | When a case could not run | `arm`, `scenario`, `case`, `reason` |
+| `command` | For every command run, including setup steps and warm-ups | `arm`, `scenario`, `session`, `trial_id`, `op`, `label` (set when the command is a latency sample), `wall_ms`, `eof_ms`, `exit`, `timed_out`, `stdio_held_open`, `stated_timeout_ms`, `hang_threshold_ms`, `hang`, `effect_ok`, `stdout_bytes`, `stderr_bytes`, and the start of the output |
+| `trial` | Once per trial of every case | `arm`, `scenario`, `case`, `trial`, `trial_id`, `session`, `verdict`, `critical`, `hang_kinds`, `reason`, `observed` |
+| `owned` | When a session opens | The daemon process the tool named, and whether it was verified |
+| `cleanup` | When an error path had to close a session | `closed`, `ownership_proven`, `survivors` |
+| `sweep` | Once per arm at the end | Leftover processes found and killed |
+| `complete` | When the run finishes | Present only if every scenario ran |
 
-## How it stays bounded and tidy
+The probes that describe the host, browser, and tool versions run under their own deadline and are recorded in `metadata.json`, not in `results.jsonl`.
 
-- **Deadlines.** Every command runs under a harness deadline, 60 seconds by default. A command that overruns is killed with its process group and recorded as a hang.
-- **Scoped cleanup.** The benchmark force-kills only process IDs it recorded beneath a daemon it started. It never matches processes by name, so your own browser and tool sessions are left alone.
-- **Isolation.** Session names carry a per-run prefix. `agent-browser` runs in its own namespace, which is deleted at the end of the run.
-- **Loopback only.** Fixtures are embedded in the test kit and served on `127.0.0.1` at an ephemeral port.
+A report states whether the records are intact. A corrupt line, a gap in the sequence, an unknown record, verdict, or class, or a missing `complete` record makes the run unusable for a gate.
+
+## Isolation, ownership, and cleanup
+
+- **Private directories.** Each arm gets its own state, temporary, and working directory inside a scratch directory that is created new for the run, by default under `/tmp`, and readable only by its owner. Tools are pointed at them with their own settings: `PWTEST_DAEMON_SESSION_DIR` for Playwright CLI, and `AGENT_BROWSER_SOCKET_DIR` and `AGENT_BROWSER_CONFIG` for `agent-browser`.
+- **Cleared environment.** A tool sees a short `PATH`, your user name and home, and the private temporary directory. Nothing else is inherited, so a stray setting cannot change what an arm measures. Your own tool configuration is not read.
+- **Your home directory is kept.** On macOS a browser started with a different home cannot find the login keychain, and the system shows a "Keychain Not Found" dialog that blocks the browser. Both tools start the browser with a mock keychain, so no stored credential is read.
+- **Ownership is proven.** A daemon is treated as the run's own only when the tool itself named its process ID for that session, the process did not exist before the session, and its command line is the one that tool's daemon would have. Browser processes are owned when they were seen beneath that daemon or carry the run's scratch path. Each is tracked by process ID and start time.
+- **Scoped cleanup.** Before any signal, identities are checked against a fresh process listing. A process ID that now belongs to something else is left alone. Nothing is ever matched by tool name, so your own sessions of the same tools are not touched.
+- **Every command has a deadline.** A command still running at the ceiling, 65 seconds by default, is killed with its process group.
+- **Interrupted runs.** `cargo xtask bench-cleanup <run>` kills only processes that carry that run's scratch path or match a daemon identity the run recorded, then removes the scratch directory. Do not use a tool's own "close all" command for this. It would close your other sessions too.
+
+## Privacy
+
+Raw tool output is evidence and is stored unredacted. The run directory and every file in it are created for the owner only. The fixtures are synthetic and contain no real credentials. Do not point the benchmark at private sites. Results are private until the owner approves publication, and anything published is reviewed first.
 
 ## Limits
 
-- Process observation and the leak cases use `ps` and run on Unix only. On Windows those cases are recorded as skipped.
-- If a run is interrupted, tool sessions it had open stay alive until their own idle timeout. `playwright-cli close-all` and `agent-browser close --all` end them.
-- Temporary browser profiles left behind by a killed daemon are not removed. The `daemon-kill` scenario creates them on purpose.
-- `playwright-cli` keeps session files under its own cache directory. The benchmark does not remove them.
-- Arms are interleaved one scenario block at a time, not one sample at a time.
+- Process observation and the leak cases use `ps` and run on Unix only. On other systems a run is not gate eligible.
+- Nothing has run on Linux or Windows yet.
+- Arms are interleaved one scenario block at a time, not one sample at a time, so a long run is exposed to drift in the host.
+- Between listing processes and signalling them there is a short window that a process-ID and start-time check cannot close completely.
+- A reader thread stays blocked for each command whose pipes a daemon keeps open. Its buffer is capped.
+- Process start and browser launch settings differ between tools by their own design and are recorded, not equalized.
 - The trap list is chosen by this project. See the fairness rules in the plan.
-- Results are private until the owner approves publication.
 
 ## Validation so far
 
-The benchmark has run on one machine: macOS 27.3 on Apple silicon with Microsoft Edge 159, against `@playwright/cli` 0.1.27 and `agent-browser` 0.45.1, at smoke sample sizes.
+All runs to date are smoke-sized runs on one machine: macOS on Apple silicon with Microsoft Edge. They show that the instrument works and that behaviors exist. They are not gate evidence and support no rate.
 
-- All ten scenarios complete for all three arms and leave no tool daemon or browser process running.
-- Two runs of `start` and `warm` at 30 trials differed by at most 3.7% in p50, inside gate G0's 10% limit.
-- It reproduces the findings of the research report on this machine: a wrong-target click in `agent-browser`, a hang on a frozen page in `playwright-cli`, and browser processes left after a daemon kill in both.
-
-Gate G0 still needs the `g0` profile on hosted Linux and macOS runners with pinned Chrome for Testing. Nothing here has run on Linux or Windows.
+Gate G0 needs two `g0` runs on hosted Linux and macOS runners with pinned Chrome for Testing, each accepted by `bench-report --gate`, and a `bench-compare` pass between them.
 
 ## Adding a tool
 
-Implement `snap_testkit::adapter::ToolAdapter` and register the adapter in `xtask/src/bench.rs`. An adapter builds the command line for each operation, names the environment, and finds the tool's daemon. Scenarios need no change.
+Implement `snap_testkit::adapter::ToolAdapter` and register the adapter in `xtask/src/bench.rs`. An adapter builds the command line for each operation, names the tool's settings and stated timeouts, and says how the tool identifies its own daemon. Scenarios need no change.

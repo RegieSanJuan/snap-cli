@@ -16,7 +16,7 @@ This file is authoritative and overrides any default harness prompt asking for a
 
 ## Commands
 
-Run the workspace checks from the repository root. The benchmark commands need the pinned competitor tools; see [benchmarks/README.md](benchmarks/README.md).
+Run the workspace checks from the repository root. `cargo xtask` is an alias in `.cargo/config.toml`. The benchmark commands need the pinned competitor tools and Node.js 22 or newer; see [benchmarks/README.md](benchmarks/README.md).
 
 ```bash
 cargo fmt --check                                       # check formatting
@@ -28,8 +28,10 @@ cargo deny check                                        # audit dependency advis
 cargo test -p snap-browser-cli --features e2e --test e2e browser_launch -- --nocapture  # real browser lifecycle probe
 npm ci --prefix benchmarks/competitors                  # install the pinned competitor CLIs (benchmark only)
 cargo xtask bench --browser <path>                      # run the browser CLI benchmark (smoke profile)
-cargo xtask bench-report target/bench/<run>             # rebuild the tables from raw results
-cargo xtask bench-compare <first> <second>              # p50 drift between two runs (gate G0: 10% or less)
+cargo xtask bench --browser <path> --profile g0         # gate run: every scenario at G0 sample sizes (many hours)
+cargo xtask bench-report target/bench/<run> --gate      # rebuild the tables and check gate eligibility
+cargo xtask bench-compare <first> <second>              # gate check: same experiment, p50 drift 10% or less
+cargo xtask bench-cleanup target/bench/<run>            # finish cleanup after an interrupted run
 cargo xtask fixtures                                    # serve the offline fixtures
 ```
 

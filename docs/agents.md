@@ -17,7 +17,8 @@ Snap CLI uses Playwright CLI's command names, session flag, and ref grammar.
 4. Read the receipt to see what changed. Add `--expect-change` when the action
    must have an observable effect.
 5. On `STALE_REF` or `REF_NOT_FOUND` (exit 5), take a new snapshot and choose a
-   current ref. Snap CLI never substitutes a look-alike element.
+   current ref. Snap CLI never substitutes a look-alike element, even an
+   identical-looking replacement.
 6. Run `close` when the task is complete.
 
 ## Waiting

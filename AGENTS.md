@@ -42,6 +42,7 @@ When code and a doc disagree, verify the code first and update stale text. If a 
 - **No unbounded waits:** Every IPC call, CDP call, wait predicate, and teardown step takes an explicit `Deadline`.
 - **No silent ref guessing:** Never auto-heal a stale ref by searching by role/name — fail fast with `STALE_REF` (exit `5`).
 - **Benchmark before product:** Do not start a roadmap stage before the gate in front of it has passed (`PLAN.md` §7). The benchmark stays tool-neutral: scenarios never name a tool, and every tool is reached through `ToolAdapter`.
+- **Benchmark honesty:** A trial passes only on independent evidence from the `Witness` or the process table. Missing evidence is inconclusive, never a pass. Never signal a process whose ownership is not proven by process ID and start time, and never match processes by name.
 - **Benchmark tooling is not a runtime dependency:** Competitor CLIs are installed with npm for measurement only. Nothing under `benchmarks/`, `crates/snap-testkit/`, or `xtask/` is linked into `snap-cli`.
 - **Base-branch protection:** Never commit directly to `main` during feature/issue work; work on a feature branch off `origin/main` (e.g., `feat/p0-01-workspace-skeleton`).
 

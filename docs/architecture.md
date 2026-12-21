@@ -42,7 +42,7 @@ Three-member Cargo workspace with **one published crate** (`crates/snap-cli/`), 
   - `src/engine/` — snapshot collapsing/filtering/text+JSON rendering, monotonic `RefRegistry`, actionability retry loop, structured `Receipt`/`Effects`, `wait` predicates, keyboard chord parser
   - `src/daemon/` — `tokio` `current_thread` runtime, hello/token/peer-cred auth, single-flight FIFO executor, disconnect cancellation, idle timer (30 min), ordered teardown + panic hook
 - `crates/snap-testkit/` (`publish = false`) — offline HTML fixtures, the loopback `FixtureServer`, the deadline-bounded process runner, tool adapters, benchmark scenarios, raw result records, and reports (§5)
-- `xtask/` (`publish = false`) — `cargo xtask bench | bench-report | bench-compare | fixtures`
+- `xtask/` (`publish = false`) — `cargo xtask bench | bench-report | bench-compare | bench-cleanup | fixtures`, through the alias in `.cargo/config.toml`
 
 ## 3. Core Invariants
 
@@ -78,7 +78,8 @@ Three-member Cargo workspace with **one published crate** (`crates/snap-cli/`), 
 - **Core commands:** `open`, `goto`, `snapshot`, `click`, `fill`, `check`, `press`, `eval`, `close`.
 - **Global flags:** `-s=<name>` or `--session` (`SNAP_SESSION`), `--json` (`SNAP_JSON=1`), `--timeout` (`SNAP_TIMEOUT`, default `15000`), `--settle` (`SNAP_SETTLE`, default `0`), `--max-chars` (`SNAP_MAX_CHARS`, default `12000`), `--mode` (`SNAP_MODE`, default `interact`).
 - **Settling:** an action waits for the navigation and requests it starts. `--settle <ms>` adds a fixed wait.
-- **Failures** carry a class, a code, a retry hint, and the observation.
+- **Failures** carry a class, a code, a retry hint, and the observation. A `TIMEOUT` also carries `details.phase` and `details.last_state`. The `target` class has two exit codes on purpose: 5 asks for a new snapshot, and 6 means the element exists and cannot be acted on yet.
+- **Output modes:** text and `--json` are both unattended and share exit codes. `close` on an absent session exits 0.
 
 | Exit | Class | Error codes |
 |---|---|---|
@@ -97,35 +98,40 @@ Three-member Cargo workspace with **one published crate** (`crates/snap-cli/`), 
 
 ## 5. Benchmark
 
-The benchmark measures any browser CLI against offline fixtures and writes raw results. It is the instrument for every gate in [PLAN.md §7](../PLAN.md#7-gates). Nothing in it is linked into the `snap-cli` binary.
+The benchmark measures any browser CLI against offline fixtures, judges each trial against independent evidence, and writes raw results. It is the instrument for every gate in [PLAN.md §7](../PLAN.md#7-gates). Nothing in it is linked into the `snap-cli` binary.
 
 ```text
 cargo xtask bench
-      │  options, arm order, metadata.json
+      │  options, run id, scratch dirs, arm order, metadata.json
       ▼
-┌───────────────┐  Op   ┌───────────────────┐  argv + env   ┌──────────────────────────┐
-│ scenario::*   │ ────▶ │ adapter::         │ ────────────▶ │ process::run (deadline)  │──▶ tool under test ──▶ browser
-│ (tool-neutral)│       │ ToolAdapter       │               │ kills the group on overrun│
-└──────┬────────┘       └───────────────────┘               └──────────────────────────┘
-       │ records                                   fixture::FixtureServer ◀── HTTP on 127.0.0.1 ── browser
-       ▼
-record::Recorder ──▶ results.jsonl, artifacts/ ──▶ report::Report ──▶ report.md
+┌───────────────┐  Op   ┌───────────────────┐ argv + isolated env ┌─────────────────────────┐
+│ scenario::*   │ ────▶ │ adapter::         │ ───────────────────▶ │ process::run (deadline) │──▶ tool ──▶ browser
+│ (tool-neutral)│       │ ToolAdapter       │                      │ kills the group on overrun│        │
+└──┬─────────┬──┘       └───────────────────┘                      └─────────────────────────┘        │
+   │         │ what really happened in the page                                                        │
+   │         └──────────── fixture::Witness ◀── fixture::FixtureServer ◀── events reported by the page ┘
+   │ records                which processes are ours: process::ProcessTable (pid + start time)
+   ▼
+record::Recorder ──▶ results.jsonl, artifacts/ ──▶ report::Report ──▶ report.md, gate eligibility
 ```
 
 | Module in `snap-testkit` | Interface | Hides |
 |---|---|---|
-| `fixture` | `FixtureServer::start`, `.url(path)` | Embedded pages, the generated catalog page, the `/slow` endpoint, port templating, shutdown on drop |
-| `process` | `run(command, deadline) -> Outcome`, `ProcessTable::capture`, `kill_processes(pids)` | Process groups, kill at the deadline, pipes held open by descendants, `ps` parsing |
-| `adapter` | `trait ToolAdapter`, `Op`, `find_ref` | Each tool's command syntax, environment, ref notation, and how to find its daemon |
-| `scenario` | `Scenario::run(env, trials)` | The scripts for latency, flow, traps, freshness, frames, frozen page, and daemon kill, and which critical classes an observation matches |
-| `record` | `Recorder::write`, `read_records` | JSON Lines layout, artifact files |
-| `metrics`, `report` | `Summary`, `wilson_95`, `Report::from_records`, `repeatability` | Percentiles, intervals, tallies, Markdown tables |
+| `fixture` | `FixtureServer::start`, `.url(path)`, `trait Witness { collect, slow_request }` | Embedded pages, the generated catalog and nesting pages, the `/slow` endpoint and its request log, the long-poll by which a page hands over its event log, bounded reads, writes, and shutdown |
+| `process` | `run(command, deadline) -> Outcome`, `ProcessTable::capture`, `Identity`, `kill_owned(identities)` | Process groups, kill and reap at the deadline, exit time against pipe end-of-file, capped capture, `ps` parsing, identity re-checks before a signal |
+| `adapter` | `trait ToolAdapter`, `Op`, `ArmDirs`, `isolated_env`, `find_ref` | Each tool's command syntax, settings, stated timeouts, ref notation, and how the tool itself names its daemon |
+| `scenario` | `Scenario::run(env, trials)`, `Scenario::cases()` | The scripts for every case, which processes a session owns, how a trial is judged, and which critical classes an observation matches |
+| `record` | `Recorder::create`, `.write`, `read_records -> Records` | JSON Lines layout, schema and sequence stamping, owner-only files, integrity checks |
+| `metrics`, `report` | `Summary`, `wilson_95`, `hang_threshold`, `Verdict`, `Report::from_records`, `repeatability`, `metadata_mismatches` | Percentiles, intervals, eligibility of samples, the rate's case set, coverage checks, Markdown tables |
 
 Rules the benchmark keeps:
 
-- **The adapter is the only seam.** Scenarios never name a tool. `PlaywrightCli` and `AgentBrowser` are the two adapters today, and Snap CLI is added as a third in the Core stage.
-- **Every command has a deadline.** A command that overruns is killed with its process group and recorded as a hang.
-- **Cleanup is scoped.** The benchmark signals only process IDs it recorded beneath a daemon it started. It matches nothing by name.
-- **Raw results come first.** Each command is appended to `results.jsonl` as it finishes. Reports are derived and can be rebuilt.
-- **Runs describe themselves.** `metadata.json` records the host, the browser path and version, each arm's version, settings and environment, trial counts, the arm order and its seed, and the harness commit.
-- **Process observation is Unix-only for now.** On other systems the cases that need it are recorded as skipped.
+- **The adapter is the only seam for tools.** Scenarios never name a tool. `PlaywrightCli` and `AgentBrowser` are the adapters today, and Snap CLI is added in the Core stage.
+- **The witness is the seam for evidence.** Scenarios ask a `Witness` what happened in a page. `FixtureServer` is the production adapter and tests use a scripted one, so verdict logic is covered without a browser.
+- **Verdicts need independent evidence.** A trial is pass, fail, or inconclusive. A failed setup step or unreadable evidence is inconclusive. It is never a pass.
+- **Every command has a deadline**, including the helpers that list and signal processes. A command that overruns is killed with its process group. A command that outlives the tool's own stated timeout by two seconds, or leaves the caller's pipes open, is recorded as a hang.
+- **Ownership is proven before anything is signalled.** A daemon is owned only when the tool named it for that session, it did not predate the session, and its command line matches. Processes are tracked by process ID and start time, and identities are re-checked against a fresh listing immediately before a signal. Nothing is matched by name.
+- **Tools run isolated.** The environment is cleared to a short allowlist, tool state lives in directories created new for the run, and the user's tool configuration is not read. The home directory is kept, because a different home hides the macOS login keychain from the browser and raises a system dialog.
+- **Raw results come first.** Each command is appended to `results.jsonl` as it finishes, in a run directory that is created new and readable only by its owner. Reports are derived and can be rebuilt.
+- **Gate checks fail closed.** A corrupt or missing record, an unknown outcome, an unfinished run, a version that differs from its pin, a hand-picked configuration, or too few conclusive trials makes a run ineligible. Two runs are compared only when they describe the same experiment and measured the same operations.
+- **Process observation is Unix-only for now.** On other systems ownership cannot be proven, the affected trials are inconclusive, and a run is not gate eligible.

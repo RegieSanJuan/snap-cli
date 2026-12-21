@@ -42,7 +42,8 @@ With no selection, it tries Chrome, Chromium, Edge, and Brave in that order.
 
 Refs come from the most recent snapshot. A ref inside a frame carries a frame
 prefix, such as `f1e3`. A ref whose element or document was replaced fails with
-`STALE_REF`. It is never matched to another element by role and name.
+`STALE_REF` and no input is sent. It is never matched to another element by
+role and name, even when a replacement looks identical.
 
 After an action, the command waits for the navigation and requests the action
 started, then returns a receipt of what changed. `--settle <ms>` adds a fixed
@@ -70,7 +71,12 @@ and `eval` results are not covered.
 ## Failures and exit codes
 
 With `--json`, a failure carries `class`, `code`, `retryable`, a hint, and what
-was observed. It does not state whose fault the failure was.
+was observed. It does not state whose fault the failure was. A `TIMEOUT` also
+carries `details.phase`, the step that was running, and `details.last_state`.
+
+Text and JSON modes use the same exit codes, and neither ever prompts. The
+`target` class has two exit codes on purpose: 5 asks for a new snapshot, and 6
+means the element exists and cannot be acted on yet.
 
 | Exit | Class | Codes | Meaning |
 | --- | --- | --- | --- |
