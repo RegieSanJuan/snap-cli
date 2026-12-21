@@ -1,374 +1,423 @@
-# Snap CLI (`snap-cli`) — Architecture, MVP Spec, Release Plan & Issue Breakdown
+# Snap CLI (`snap-cli`) — Roadmap, Launch Contract, Gates & Issue Plan
 
 | | |
 |---|---|
-| **Status** | Approved baseline · Phase 0–4 issues filed on GitHub |
-| **Date** | 2026-12-05 |
-| **Repo** | `https://github.com/RegieSanJuan/snap-cli.git` (private, unborn `main`, 0 commits) |
+| **Status** | Benchmark-first redesign, approved by the owner on 2026-12-21. Replaces the phased plan of 2026-12-05. |
+| **Evidence** | [docs/research/2026-12-21-product-deliberation.md](docs/research/2026-12-21-product-deliberation.md) and [ADR 0004](docs/adr/0004-benchmark-first-direction.md) |
+| **Repo** | `https://github.com/RegieSanJuan/snap-cli` · tracking issue [#48](https://github.com/RegieSanJuan/snap-cli/issues/48) |
 
-**Goal:** A single, standalone Rust executable (`snap-cli`) that lets AI coding agents (and humans) drive a real Chromium browser with compact snapshots, verified action receipts, fail-fast refs, and zero zombie processes. Needs no Node.js or Python runtime.
+**Goal:** A browser command that an agent harness or CI job can call unattended. It speaks Playwright CLI's commands, returns inside its deadline every time, says precisely what went wrong, never acts on the wrong element, and leaves nothing behind.
 
-**Architecture:** A thin CLI client talks over local IPC to a per-session background daemon. The daemon owns the Chromium process, a lean custom CDP connection, and snapshot/ref state. A driver-neutral engine (snapshot, refs, actionability, receipts) sits behind an internal `BrowserDriver` seam — Chromium/CDP in MVP, WebDriver BiDi in Phase 4.
+**Approach:** Measure first. A tool-neutral benchmark of the incumbent CLIs is the first deliverable. A two-week minimal core must then beat numerical gates on that benchmark, or the project stops. Launch capabilities are built only after that.
 
-**Tech stack:** Rust (edition 2024, MSRV 1.85), `tokio` (current-thread runtime in daemon), `tokio-tungstenite`, `serde`/`serde_json`, `clap`, `thiserror`, `tracing`, `fs4` (file locks), `rustix` (Unix), `windows-sys` (Windows). Tests use `assert_cmd`, `insta`, `tiny_http` (fixtures), `sysinfo` (orphan checks), and `hyperfine` (latency). Releases use `dist` (`cargo-dist`).
+**What is not claimed:** Nothing measured so far shows that Snap CLI will meet its targets. Rust is an implementation choice. The research found that a native stack changes per-command start-up, daemon memory, and the need for Node. It does not change waits, browser work, or reliability.
+
+**Tech stack:** Rust (edition 2024, MSRV 1.85), `tokio` (current-thread runtime in the daemon), `tokio-tungstenite`, `serde`/`serde_json`, `clap`, `libc` (Unix), `windows-sys` (Windows). The benchmark and its fixtures live in `crates/snap-testkit` and `xtask` and are never linked into the binary.
 
 ## Global Constraints
 
-- Binary name: `snap-cli` (`[[bin]] name = "snap-cli"`). `crates.io` package name is **not** `snap-cli`/`snap_cli` (taken); see §8.
-- Built-in commands need no Node.js or Python runtime.
-- License: dual `MIT OR Apache-2.0` (`LICENSE-MIT` and `LICENSE-APACHE` at repo root).
-- MVP has exactly 10 commands: `open`, `goto`, `snapshot`, `click`, `fill`, `press`, `wait`, `screenshot`, `status`, `close` (+ global `--session`, `--json`, `--timeout`).
-- Tier-1 release targets: `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc` (+ static Linux musl extras).
-- CI (MVP): build + unit tests on macOS, Linux, and Windows; real headless-Chromium E2E on Linux and macOS (Windows E2E in Phase 2).
-- Latency target: < 150 ms p50 for a warm-session IPC command excluding page load (Linux CI).
-- No command may hang: every CDP call, IPC call, and wait has a hard deadline.
-- Repo writes, commits, pushes, and issue creation wait for Regie's approval.
+- Binary name: `snap-cli` (`[[bin]] name = "snap-cli"`). The `crates.io` package is `snap-browser-cli`; see §10.
+- Built-in commands need no Node.js or Python runtime. The benchmark may install competitor CLIs with npm. That is development tooling and is never a runtime dependency.
+- License: dual `MIT OR Apache-2.0`.
+- No command may hang: every CDP call, IPC call, wait, and teardown step has a hard deadline.
+- A ref is never silently re-resolved to a different element.
+- The production CLI stays behind benchmark results. No stage starts before the gate in front of it passes.
+- Repository pushes, issue changes, and publication wait for the owner's approval.
 
 ---
 
-## 1. Product Vision & Agent-First Edge
+## 1. Product Direction
 
-**Vision:** `snap-cli` is the browser tool an AI agent can call 200 times in a session without blowing its context window, misreading a no-op as success, or leaving 14 orphan Chrome processes behind. It is Playwright-inspired (refs from an accessibility snapshot, actionability checks, `storageState`, traces) while fixing the failure modes coding agents hit in practice.
+**Audience:** people who build agent harnesses, sandboxes, and CI pipelines. Their harness kills a tool call after N seconds, and they need every browser command to return inside that deadline and leave no process behind.
 
-| # | Pain point (Reddit + `microsoft/playwright-cli` issues) | Stock `playwright-cli` / Playwright MCP | `snap-cli` |
-|---|---|---|---|
-| 1 | **Snapshot token bloat** (5k–15k+ tokens/step) | Full ARIA YAML snapshot returned after most actions | Snapshots only on demand. Compact one-line-per-node grammar collapses ignored/generic nodes; `--interactive`, `--depth`, and `--max-chars` (default 12,000 chars with truncation footer/hint) bound output. Strict `--json`; `snapshot --diff` in Phase 2. Screenshots write to disk, never base64 on stdout. |
-| 2 | **Silent drift / false positives** | Actions report ok once input dispatches | Every `click`/`fill`/`press` returns a **structured receipt** (`url_before`/`url_after`, `value_after`, `changed`, `effects[]`). Hit-test catches occlusion (`OCCLUDED` names covering element). `--expect-change` turns no-ops into exit 7 (`NO_EFFECT`). |
-| 3 | **Stale/dead refs across navigations & SPA re-renders** (`#42777`) | Ref resolves to wrong node or hangs until timeout | Monotonic refs (`@e1`, `@e2`, …) never reused within a session, stamped with document **generation** (bumps on cross-document nav). Old-generation or detached nodes fail fast with `STALE_REF` (exit 5) + hint `snap-cli snapshot`. Same-doc `pushState` preserves connected refs. |
-| 4 | **Zombie Chrome, lock collisions, hanging commands** (`#475`, `#483`, `#489`, `#1458`, `#41530`) | Shared browser/profile locks, hanging CLI calls, leaked Chrome processes | Hard deadline on every CDP/IPC call + client wall clock. Truly detached daemon (`setsid`, no inherited stdio fds, Windows breakaway + self-job). Teardown escalates `Browser.close` → `SIGTERM` → `SIGKILL` on process group + temp profile delete. Linux `PDEATHSIG`, Windows job object, macOS stale-lock reaper. Isolated `--session <name>` prevents lock collisions. |
-| 5 | **Auth / fresh-profile friction, flaky `--cdp` attach** | Attaching hangs on suspended tabs | Phase 2 adds `--cdp-url` attach with **per-target timeouts** (skips suspended/discarded tabs) + `--profile <dir>` dedicated persistent profiles (Chrome 136+ safe). |
+**Position against the incumbents** (measured on one macOS machine with Edge; see the research report for method and limits):
 
-Additional differentiators:
-- **Single static-feel binary:** ~5–8 MB, no `npm i`, shell/PowerShell installers.
-- **Agent-safe secrets:** `fill @e2 -` reads from stdin (never in argv/`ps`/history); password values render as `"••••"` in snapshots & receipts.
-- **Dialogs never freeze sessions:** `alert`/`confirm`/`prompt` are auto-handled in MVP and reported in `effects`.
+| Target the owner set | What the evidence says | Still unproven |
+|---|---|---|
+| At least 2× faster than Playwright CLI on slow operations | Playwright CLI's slow operations cost about 120 ms of Node client start-up plus a documented 500 ms settle wait. Its daemon answers in 1 to 2 ms. | Playwright CLI with the wait set to 0 is already 4 to 5 times faster than its default. A fair claim is measured at equal post-action freshness. |
+| Competitive with `agent-browser` | Same architecture class, so plausible. | `agent-browser` runs at 4 to 53 ms per command. No speed win is expected. |
+| Measurably fewer critical failures | Both incumbents show critical failures on the fixtures: a wrong-element click, a hang, and orphaned processes. | Whether Snap CLI avoids them. |
+| Familiar Playwright CLI syntax | Command shapes are simple. | How far compatibility must go for an agent to switch without a new skill file. |
+
+**Why users would switch:** the trackers of both incumbents are dominated by hangs, orphaned browsers, attach failures, and install problems. Performance is about 1% of complaints. The product claim is therefore reliability under supervision, with speed as a guard rail.
 
 ---
 
-## 2. Settled Decisions Summary
+## 2. Settled Decisions
 
 | ID | Topic | Decision |
 |---|---|---|
-| N1 | Name / repo / binary | **Snap CLI**. Repo & binary `snap-cli` (avoids Ubuntu `/usr/bin/snap`). |
-| N2 | `crates.io` | `snap_cli` is taken (`-`/`_` equivalent). Publish under another crate name with `[[bin]] name = "snap-cli"`. **Checked 2026-12-05: `snap-browser-cli`, `snap-browser`, `snapcli` are available.** Walkthrough in §8. |
-| Q1 | Positioning | Agent-first, Playwright-inspired, standalone Rust, zero Node/Python; selective interop later, not flag parity. |
-| Q2 | Session architecture | Auto-spawned background daemon per named session over local IPC (UDS on macOS/Linux, named pipe on Windows), idle timeout + `close` / `close --all`. |
-| Q3 | Browser provisioning | MVP auto-detects system Chrome/Chromium/Edge/Brave + `--browser-path` / `SNAP_BROWSER_PATH` (headless default, `--headed`). Phase 2 adds `snap-cli install` (Chrome for Testing). |
-| Q4 | MVP command surface | 10 commands: `open`, `goto`, `snapshot`, `click`, `fill`, `press`, `wait`, `screenshot`, `status`, `close` + `--session`, `--json`, `--timeout`. |
-| Q5 | MVP success criteria | Local demo form on ephemeral localhost port for demo + offline CI E2E (happy path, stale refs, traps, zero orphans, warm p50 < 150 ms). |
-| Q6 | Snapshot / refs / receipts | AXTree + DOMSnapshot enrichment, monotonic `@eN` refs (`backendNodeId`, generation-scoped), compact text + `--json` + filters, structured receipts & typed errors. |
-| Q7 | Roadmap | Phase 2: agent power & daily workflows; Phase 3: mocking, tracing, video, codegen; Phase 4: Firefox/WebKit via BiDi behind `BrowserDriver` + selective Playwright compat. |
-| Q8 | License / platforms | Dual `MIT OR Apache-2.0`; 5 Tier-1 targets; CI unit tests on macOS/Linux/Windows, E2E on Linux + macOS (Windows E2E in Phase 2). |
-| Q9 | Distribution | Tagged GitHub Releases (`v0.1.0+`) via `dist` (archives, SHA256, shell/PowerShell installers); optional Homebrew tap & `crates.io` once public. |
+| N1 | Name / repo / binary | **Snap CLI**. Repo and binary `snap-cli`. |
+| N2 | `crates.io` | Package `snap-browser-cli` with `[[bin]] name = "snap-cli"`. |
+| R1 | Goal and ranking | A widely adopted open-source product. Reliability first, then speed, then token cost. Stop if no meaningful edge can be shown. |
+| R2 | Method | Benchmark first. Outcome matters more than ownership. Publish neutral side-by-side results once approved. Upstream issue filing is on hold. |
+| R3 | Command surface | Playwright CLI's command names, flags, session syntax, and ref grammar, with Snap CLI's own structured output. Core browser workflow first. |
+| R4 | Launch scope | Six capabilities: policy modes, failure classification, frame-scoped refs, default redaction, WebSocket and SSE monitoring, unattended operation. |
+| R5 | Settle behavior | Event-driven by default: wait for the navigation and requests an action starts. An explicit `--settle <ms>` gives parity with Playwright CLI's fixed wait. |
+| R6 | Comparison baseline | Every result is published against Playwright CLI defaults, Playwright CLI with the settle wait at 0, and `agent-browser`. |
+| R7 | Gates | G0 to G4 with the thresholds in §7. A failed gate stops the work unless the owner chooses otherwise in writing. |
+| Q2 | Session architecture | Auto-spawned background daemon per named session over local IPC, with an idle timeout. Unchanged. |
+| Q3 | Browser provisioning | Auto-detect system Chrome, Chromium, Edge, or Brave, plus an explicit path. Unchanged. |
+| Q8 | License and platforms | Dual `MIT OR Apache-2.0`. Linux x64 and macOS arm64 for the core. Windows x64 before launch. |
+
+Superseded from the 2026-12-05 plan: the ten-command MVP surface with `@eN` refs (Q4, Q6), the sub-150 ms latency target as a product claim (Q5), and the Phase 2 to 4 feature roadmap (Q7).
 
 ---
 
-## 3. System Architecture & Rust Workspace Design
+## 3. Architecture
 
-### 3.1 Runtime topology
-
-```text
- agent / human shell
-        │  argv
-        ▼
-┌──────────────────┐   framed JSON over UDS / named pipe   ┌──────────────────────────────────────────┐
-│ snap-cli (client)│ ─────────────────────────────────────▶ │ snap-cli __daemon --session <name>       │
-│  short-lived     │ ◀───────────────────────────────────── │  (detached, one per session)             │
-│  parse → call →  │      one request per connection        │  ┌────────────┐  ┌─────────────────────┐ │
-│  render → exit   │                                        │  │ server +   │→ │ Engine<D: Driver>   │ │
-└──────────────────┘                                        │  │ executor   │  │ snapshot/refs/acts  │ │
-        │ (spawns if absent, waits on readiness pipe)       │  └────────────┘  └─────────┬───────────┘ │
-        └──────────────────────────────────────────────────▶│                  ChromiumDriver (CDP)    │
-                                                            └──────────────────────────┬───────────────┘
-                                                                     WebSocket (MVP) / │ pipe (D2 spike)
-                                                                                       ▼
-                                                                      Chrome/Edge/Brave/Chromium
-                                                                      (own process group / job, temp profile)
-```
-
-### 3.2 Workspace layout
-
-**Recommendation:** A **3-member workspace with one published package** (`crates/snap-cli/`), enforcing boundaries via `pub(crate)` deep modules while keeping `crates/snap-testkit/` and `xtask/` as `publish = false`. Single published package avoids multi-crate release coordination on `crates.io`.
+[docs/architecture.md](docs/architecture.md) is authoritative. In brief:
 
 ```text
-snap-cli/                                   # repo root
-├── Cargo.toml                              # [workspace], workspace.package, workspace.dependencies, workspace.lints
-├── Cargo.lock                              # committed (binary project)
-├── rust-toolchain.toml                     # pinned stable, rustfmt + clippy
-├── rustfmt.toml · deny.toml · .editorconfig
-├── dist-workspace.toml                     # added in P1-17
-├── LICENSE-MIT · LICENSE-APACHE · README.md · CHANGELOG.md · CONTRIBUTING.md · SECURITY.md
-├── .github/
-│   ├── workflows/{ci.yml, e2e.yml, release.yml}
-│   ├── ISSUE_TEMPLATE/{bug.yml, feature.yml} · pull_request_template.md · dependabot.yml
-├── docs/
-│   ├── architecture.md · cli-reference.md · agents.md · schema/snap-cli-v1.json · adr/0001-cdp-client.md …
-├── crates/
-│   ├── snap-cli/                           # THE published crate (D3 name), [[bin]] name="snap-cli"
-│   │   ├── src/
-│   │   │   ├── main.rs                     # ≤40 lines: dispatch cli::run or daemon::run (__daemon)
-│   │   │   ├── cli/      {mod,args,render_text,render_json,exit}.rs
-│   │   │   ├── protocol/ {mod,frame,messages,error}.rs
-│   │   │   ├── client/   {mod,spawn}.rs
-│   │   │   ├── daemon/   {mod,server,executor,lifecycle}.rs
-│   │   │   ├── session/  {mod,paths,state,lock,reap}.rs
-│   │   │   ├── platform/ {mod,unix,windows}.rs
-│   │   │   ├── browser/  {mod,discover,launch}.rs
-│   │   │   ├── cdp/      {mod,transport,connection,events}.rs + methods/{target,page,runtime,dom,dom_snapshot,accessibility,input,browser}.rs
-│   │   │   ├── driver/   {mod,fake}.rs + chromium/{mod,lifecycle,capture,interact}.rs
-│   │   │   └── engine/   {mod,refs,wait}.rs + snapshot/{model,collapse,filter,text,json}.rs + act/{actionability,receipt,keyboard}.rs
-│   │   └── tests/        cli_contract.rs · e2e.rs (required-features = ["e2e"]) · e2e/{flow,stale,orphans,hang,traps}.rs
-│   └── snap-testkit/                       # publish = false — fixture server, HTML fixtures, orphan checks
-│       ├── src/{lib,server,orphans}.rs
-│       └── fixtures/{signup.html,traps.html,spa.html,slow.html}
-└── xtask/                                  # publish = false — `cargo xtask demo | bench | e2e`
+agent / CI shell ──argv──▶ snap-cli (client) ──local IPC──▶ snap-cli __daemon --session <name>
+                                                              └─ Engine<D: BrowserDriver> ─ ChromiumDriver (CDP)
+                                                                                               └─ Chrome / Edge
 ```
 
-### 3.3 Deep module map
-
-| Module | Narrow interface | Hides |
+| Module | State | Role |
 |---|---|---|
-| `cli` | `cli::run(argv) -> ExitCode` | clap grammar, env fallbacks, text/JSON rendering, error→exit mapping, `goto` auto-start |
-| `protocol` | `Request`, `Response`, `ErrorCode`, `write_frame`/`read_frame`, `PROTOCOL_VERSION` | 4-byte length-prefixed framing, 16 MiB cap, versioned serde, hello/token handshake |
-| `client` | `SessionClient::{connect, connect_or_spawn, call}` | socket paths, spawn lock, readiness pipe, stale reaping, client wall-clock cap |
-| `session` | `SessionDir::resolve`, `SessionState::{read,write}`, `DaemonLock::try_acquire`, `reap_stale`, `list` | OS state roots, macOS 104-byte `sun_path` fallback, perms (0700/0600, Windows ACL), pid/marker verification |
-| `platform` | `spawn_detached`, `release_readiness_pipe`, `ProcessTree::{spawn, pid, root_exited, kill}` | `setsid`, descriptor inheritance, `PR_SET_PDEATHSIG`, process groups, Windows creation flags and per-browser Jobs |
-| `browser` | `discover`, `launch` → `LaunchedBrowser::shutdown(deadline, close)` | per-OS search paths/registry, Chrome flags, `DevToolsActivePort` polling, bounded CDP close callback, profile cleanup retries |
-| `cdp` | `CdpConnection::connect`, `.attach_page`, `CdpSession::send::<M>(params, dl)`, `.events()` | WebSocket I/O, id correlation, flattened session multiplexing, tolerant decoding, late-reply dropping |
-| `driver` | `trait BrowserDriver`, `NodeHandle`, `RawTree`, `ElementState`, `Effects` | CDP target attach, generation tracking, AX/DOMSnapshot merge, hit-test occlusion, input dispatch, dialog auto-handling |
-| `engine` | `Engine::<D>::{goto, snapshot, act, wait, screenshot, status}` | node collapsing, filters, monotonic ref registry, text grammar, actionability retry loop, receipt/effect computation, key chords |
-| `daemon` | `daemon::run(DaemonConfig) -> !` | accept loop, hello auth, single-flight FIFO executor, disconnect cancellation, idle timer, signal/panic teardown |
+| `platform` | Implemented, on `main` | Detached daemon start, process-tree containment and kill |
+| `browser` | Implemented, on `main` | Discovery, isolated launch, bounded shutdown |
+| `cdp` | Implemented, unmerged (branch `RegieSanJuan/p1-07-cdp-client`, commit `820b40e`) | Deadline-bounded CDP client |
+| `protocol`, `session`, `client`, `daemon` | Planned for the Core stage | IPC, state, reaper, executor |
+| `driver`, `engine`, `cli` | Planned for the Core stage | Snapshot, refs, actions, command front end |
+| `snap-testkit`, `xtask` | Benchmark foundation implemented | Fixtures, adapters, scenarios, reports |
 
-### 3.4 CDP layer recommendation
+Design rules that carry over unchanged: CDP types stay inside `cdp` and `driver/chromium`; the engine is driver-neutral and tested against a fake driver; `unsafe` is confined to `platform`; every wait takes an explicit deadline.
 
-| Criterion | **Custom lean client** (`tokio-tungstenite` + minimal serde structs) | `chromiumoxide` | `headless_chrome` |
+Design points that change with this plan:
+
+- **Refs** use Playwright CLI's grammar: `e12`, and `f1e3` for an element in a frame. They are stable across snapshots of an unchanged document and fail as stale after the element or its document is replaced.
+- **Settling** is event-driven (decision R5).
+- **Errors** carry a class, a code, a retry hint, and what was observed (§5, capability 2).
+- **BiDi and a second driver** are out of scope until a second production adapter is funded.
+
+---
+
+## 4. Launch CLI Contract
+
+Everything in this section is planned. The binary today prints `--help` and `--version`.
+
+### 4.1 Global flags
+
+| Flag | Environment | Behavior |
+|---|---|---|
+| `-s=<name>`, `--session <name>` | `SNAP_SESSION` | Selects a named session. Default `default`. |
+| `--json` | `SNAP_JSON=1` | One JSON document on stdout for success and for failure (`schema: "snap-cli/v1"`). |
+| `--timeout <ms>` | `SNAP_TIMEOUT` | Deadline for the command. Default `15000`. The client also enforces deadline plus 2 seconds of wall clock. |
+| `--settle <ms>` | `SNAP_SETTLE` | Adds a fixed wait after each action. Default `0`, which leaves only the event-driven wait. |
+| `--max-chars <n>` | `SNAP_MAX_CHARS` | Caps page output. Default `12000`, with a truncation notice. `0` removes the cap. |
+| `--mode inspect\|interact` | `SNAP_MODE` | Policy mode (capability 1). Default `interact`. |
+
+### 4.2 Commands
+
+| Stage | Commands | Notes |
+|---|---|---|
+| **Core** | `open [url]`, `goto <url>`, `snapshot`, `click <ref>`, `fill <ref> <text>`, `check <ref>`, `press <key>`, `eval <func>`, `close` | Names and argument order follow Playwright CLI. `fill <ref> -` reads the value from stdin. `--expect-change` on an action turns a no-op into exit 7. |
+| **Before launch** | `uncheck`, `type`, `hover`, `select`, `screenshot`, `list`, `close-all`, plus the monitoring commands of capability 5 | Added only as far as the compatibility list in §6 needs them. |
+| **After launch** | Tabs, storage, network mocking, tracing, video, codegen | See §11. |
+
+### 4.3 Output
+
+- Text output uses the snapshot line grammar agents already know: `- role "name" [attributes] [ref=e12]`.
+- Snap CLI does not reproduce Playwright CLI's Markdown reply wrapper, generated code blocks, or file layout.
+- Every action returns a receipt: what was acted on, what changed, and how long it took.
+- Password values, configured secrets, and sensitive headers and URL parameters are redacted by default (capability 4).
+
+### 4.4 Failure classes and exit codes
+
+| Exit | Class | Codes | Retry hint |
 |---|---|---|---|
-| Binary size & compile time | Smallest & fastest (~30 typed CDP methods) | Large & slow (full generated `chromiumoxide_cdp`) | Medium–large |
-| Timeout / cancel safety | Full control: per-call `Deadline`, dropped futures clean up pending id | Global timeout + polled `Handler` owned by crate | Sync thread-based; poor fit for tokio cancellation |
-| Chrome version drift | Tolerant decoding (ignore unknown fields/events, `Other(String)` enums) | Strict generated types prone to Chrome drift decode errors | Same class of risk |
-| Process / BiDi control | 100% ours via `browser`/`platform` and `BrowserDriver` | Library owns launcher/types; wrapping costs similar effort | Library owns launcher/sync threads |
+| `0` | — | Success | — |
+| `1` | `internal` | `INTERNAL` | No |
+| `2` | `usage` | `USAGE` | No |
+| `3` | `browser` | `BROWSER_NOT_FOUND`, `BROWSER_LAUNCH_FAILED`, `BROWSER_CRASHED` | After relaunch |
+| `4` | `timeout` | `TIMEOUT` | Yes |
+| `5` | `target` | `STALE_REF`, `REF_NOT_FOUND`, `INACCESSIBLE` | After a new snapshot |
+| `6` | `target` | `NOT_ACTIONABLE`, `OCCLUDED` | After the page changes |
+| `7` | `effect` | `NO_EFFECT`, only with `--expect-change` | After the page changes |
+| `8` | `navigation` | `NAVIGATION_FAILED`, `NETWORK_FAILED` | Depends on the observed error |
+| `9` | `session` | `SESSION_NOT_FOUND`, `DAEMON_UNREACHABLE`, `PROTOCOL_MISMATCH` | After `open` |
+| `10` | `policy` | `POLICY_DENIED` | No |
+| `11` | `unknown` | `UNKNOWN` | Not stated |
 
-**Recommendation: build the custom lean CDP client (~2–3k LOC)** behind an internal `Transport` seam (`WebSocketTransport` in MVP; `PipeTransport` optional via D2). `chromiumoxide` remains a contained fallback if spike P0-04 shows unexpected friction. Documented in `docs/adr/0001-cdp-client.md`.
-
-Key MVP CDP methods: `Target.{createTarget,attachToTarget(flatten:true),setDiscoverTargets}`, `Page.{enable,navigate,setLifecycleEventsEnabled,captureScreenshot,getLayoutMetrics,handleJavaScriptDialog}`, `Runtime.{enable,evaluate,callFunctionOn}`, `DOM.{getDocument,resolveNode,describeNode,getContentQuads,getNodeForLocation,scrollIntoViewIfNeeded,focus}`, `DOMSnapshot.captureSnapshot`, `Accessibility.{enable,getFullAXTree,getPartialAXTree}`, `Input.{dispatchMouseEvent,dispatchKeyEvent,insertText}`, `Browser.{close,getVersion,setDownloadBehavior}`, plus lifecycle/navigation/dialog/crash/network events.
-
-### 3.5 Session daemon & IPC architecture
-
-- **Wire protocol:** 4-byte big-endian `u32` length + UTF-8 JSON-RPC 2.0 (capped at 16 MiB before allocation). One request per short-lived connection in MVP; length-prefixing supports Phase 2 streaming (`console --follow`). Client disconnect cancels the in-flight command at the next await point. Protocol mismatch returns `PROTOCOL_MISMATCH` (exit 9).
-- **Auth:** Unix `0700` dir / `0600` socket + `peer_cred()` uid match; Windows named pipe explicit current-user-SID DACL + `PIPE_REJECT_REMOTE_CLIENTS`; plus 128-bit session `token` file checked in `hello`.
-- **State paths** (session name regex `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`, overridable via `SNAP_STATE_DIR`):
-  - Linux: `$XDG_RUNTIME_DIR/snap-cli` (fallback `/tmp/snap-cli-$UID`, verifying owner/mode/non-symlink) → `<root>/s/<hash12(name)>.sock`
-  - macOS: `$TMPDIR/snap-cli` → `<root>/s/<hash12(name)>.sock` (fallback `/tmp/snap-cli-$UID` if `sun_path` > 100 bytes)
-  - Windows: `%LOCALAPPDATA%\snap-cli` → `\\.\pipe\snap-cli-<hash12(userSID)>-<hash12(name)>`
-- **Connect-or-spawn:** (1) connect + `hello` (1 s cap); (2) acquire `spawn.lock` (bounded by deadline) and retry (1); (3) non-blocking `daemon.lock` — if acquired, daemon died → `reap_stale` (kill browser pid only if cmdline contains `--snap-cli-session=<name>`, remove stale socket/profile); if lock held, return `DAEMON_UNREACHABLE` (exit 9); (4) spawn detached `snap-cli __daemon`, read one JSON readiness line (`{"ready":true}` or `{"error":...}`), then connect.
-- **Process detachment and browser containment** ([ADR 0003](docs/adr/0003-process-containment.md)):
-  - POSIX: `setsid()`, mark inherited fds ≥ 3 close-on-exec, stdin `/dev/null`, private readiness pipe redirected to `/dev/null` after ready, stderr to rotated `daemon.log` (5 MiB cap). Browser launch uses `process_group(0)`, Linux `PR_SET_PDEATHSIG(SIGKILL)` from the daemon main thread, and the marker flag `--snap-cli-session=<name>`.
-  - Windows: `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB` (retry on `ERROR_ACCESS_DENIED` without breakaway and report `detached:"partial"`). Start the browser suspended, assign it to a private `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job held by the daemon, then resume it.
-- **Hard timeouts:** Default `--timeout 15000` ms (`SNAP_TIMEOUT`); client wall-clock cap `deadline + 2 s` → `TIMEOUT` (exit 4). Internal caps: hello 1 s, `Browser.close` 2 s, teardown steps 2 s each, launch 20 s.
-- **Graceful teardown (`close`, idle 30 min default, signals, panic hook):** stop accepting → cancel in-flight → `Browser.close` (2 s) → `ProcessTree::kill` with one absolute deadline for escalation and exit verification → delete temp profile (5×200 ms retry) → unlink socket/state/token → exit 0.
-
-### 3.6 Snapshot, ref & action-receipt engine
-
-1. **Capture (main frame in MVP; iframes Phase 2):** merge `Accessibility.getFullAXTree` + `DOMSnapshot.captureSnapshot` (bounds, visibility, computed styles, values, attrs) into driver-neutral `RawTree`.
-2. **Collapse & classify:** drop `ignored` nodes (hoisting children), collapse unnamed single-child `generic`/`none`, fold redundant `StaticText`, truncate names at 80 chars. Omit hidden nodes; mark off-viewport nodes `offscreen`. Classify interactive by role, `tabindex >= 0`, or non-inherited `cursor:pointer`.
-3. **Monotonic refs:** `(generation, backendNodeId)` keeps the same `@eN` across snapshots in the same generation; counter never reuses IDs within a session. Cross-document navigation bumps `generation`. Stale generation or detached node fails fast with `STALE_REF` (exit 5) — **never silently re-queries by role/name**.
-4. **Filters:** `--interactive` (keeps interactive + named context ancestors), `--depth N`, `--max-chars N` (default 12,000; `0` = unlimited, truncates cleanly at whole line with footer).
-5. **Actionability (retried 50→100 ms until deadline):** attached (`STALE_REF`), visible (`hidden`), stable across 2 RAFs on `click` (`unstable`), enabled (`disabled`), editable on `fill` (`not_editable`), scroll into view, hit-test `DOM.getNodeForLocation` on `click` (`OCCLUDED` naming occluder).
-6. **Effect observation & receipt:** snapshot pre-state + isolated-world `MutationObserver` → run action → settle (wait for committed navigation or 50 ms quiet window up to 500 ms) → report `effects ⊆ {navigation, url_change, dom_mutation, value_change, focus_change, checked_change, dialog, popup}` and `changed = !effects.is_empty()`. `--expect-change` with `changed=false` exits 7 (`NO_EFFECT`).
-
-### 3.7 Internal `BrowserDriver` trait seam
-
-```rust
-pub(crate) trait BrowserDriver {
-    async fn navigate(&mut self, url: &str, until: LoadState, dl: Deadline) -> Result<Navigation, DriverError>;
-    async fn page_info(&mut self, dl: Deadline) -> Result<PageInfo, DriverError>;
-    async fn capture(&mut self, dl: Deadline) -> Result<RawTree, DriverError>;
-    async fn resolve_css(&mut self, selector: &str, dl: Deadline) -> Result<Vec<NodeHandle>, DriverError>;
-    async fn probe(&mut self, node: &NodeHandle, dl: Deadline) -> Result<ElementState, DriverError>;
-    async fn begin_observe(&mut self, target: Option<&NodeHandle>, dl: Deadline) -> Result<ObserveToken, DriverError>;
-    async fn perform(&mut self, node: Option<&NodeHandle>, action: &Action, dl: Deadline) -> Result<(), DriverError>;
-    async fn end_observe(&mut self, token: ObserveToken, settle: Settle, dl: Deadline) -> Result<Effects, DriverError>;
-    async fn poll(&mut self, cond: &WaitCondition, dl: Deadline) -> Result<WaitProbe, DriverError>;
-    async fn screenshot(&mut self, opts: &ShotOpts, dl: Deadline) -> Result<Image, DriverError>;
-    async fn shutdown(self, grace: Duration) -> ShutdownReport;
-}
-```
-
-Real seam from day one: `ChromiumDriver` in production, `FakeDriver` in unit tests. Phase 4 `BiDiDriver` implements `capture` via JS-computed AX approximation (since WebDriver BiDi lacks a full AX-tree dump).
+Codes `0` to `9` keep their meaning from the earlier plan. A failure reports what was observed, such as `net::ERR_CONNECTION_REFUSED`. It does not guess whose fault it was. `unknown` is a legitimate answer.
 
 ---
 
-## 4. MVP CLI Contract (`v0.1.0`)
+## 5. Launch Capabilities
 
-### 4.1 Global flags & JSON envelope
+Each capability ships only when its acceptance test passes and the Core gate suite still passes. A capability that cannot pass is cut from launch. Numbering follows the owner's list. Effort is an estimate for one person with agent assistance.
 
-- `--session <name>` (`SNAP_SESSION`, default `default`)
-- `--json` (`SNAP_JSON=1`) — single JSON envelope on stdout for success & error (`schema: "snap-cli/v1"`)
-- `--timeout <ms>` (`SNAP_TIMEOUT`, default `15000`)
-- `-v, --verbose` (`SNAP_LOG=debug`, diagnostics to stderr only)
-
-### 4.2 Commands (10 MVP commands)
-
-| Command | Syntax | Key behavior |
-|---|---|---|
-| `open` | `snap-cli open [<url>] [--headed] [--browser chrome\|chromium\|edge\|brave] [--browser-path <p>] [--viewport <W>x<H>] [--idle-timeout <dur>]` | Starts/reuses session (default viewport `1280x720`). Reports `ignored_options` if reused with conflicting flags. |
-| `goto` | `snap-cli goto <url> [--wait-until load\|domcontentloaded\|networkidle\|commit]` | Default `load`. Auto-starts session if none exists (D4). Receipt: `url_before/after`, `status`, `title`, `generation`. |
-| `snapshot` | `snap-cli snapshot [--interactive] [--depth <n>] [--max-chars <n>]` | Compact text default + `--json` flat document-order `nodes` with `depth`. |
-| `click` | `snap-cli click <target> [--expect-change]` | Actionability checks + structured receipt. |
-| `fill` | `snap-cli fill <target> <value\|-> [--expect-change]` | `-` reads stdin; passwords masked as `••••`; reports `value_after` & `value_matches`. |
-| `press` | `snap-cli press <key> [--target <target>] [--expect-change]` | Named keys, printable ASCII, chords (`Control+a`, `ControlOrMeta+Enter`). |
-| `wait` | `snap-cli wait <ms>` \| `--text <s>` \| `--text-gone <s>` \| `--target <t> [--state ...]` \| `--url <glob>` \| `--load ...` | `TIMEOUT` includes `details.last_state`. |
-| `screenshot` | `snap-cli screenshot [<path>] [--full-page] [--target <t>] [--format png\|jpeg]` | Client writes file relative to caller cwd; prints path/bytes/dimensions (never base64). |
-| `status` | `snap-cli status [--all]` | Session, pids, browser version, URL, generation, last `snapshot_id`, idle remaining. Missing session exits 0 (`running:false`). |
-| `close` | `snap-cli close [--all] [--force]` | Teardown receipt (`browser_exit`, `profile_removed`). Missing session exits 0 (idempotent). |
-
-### 4.3 Example outputs
-
-```text
-$ snap-cli snapshot
-# s3 · http://127.0.0.1:51234/signup.html · "Create account — Snap Demo" · 11 nodes (5 interactive)
-heading "Create account" level=1
-form "Sign up"
-  textbox "Email" @e1 required type=email value=""
-  textbox "Password" @e2 required type=password
-  checkbox "I accept the terms" @e3 unchecked
-  button "Create account" @e4
-  alert "Enter a valid email address"
-link "Privacy policy" @e5 href=/privacy.html
-```
-
-```text
-$ snap-cli fill @e1 ada@example.com
-ok fill @e1 textbox "Email" · value_after="ada@example.com" · changed (value_change, dom_mutation×2) · 61ms
-
-$ snap-cli click @e9
-error OCCLUDED: @e9 button "Delete" is covered by dialog "Cookie preferences" (div#cookie-banner)
-hint: dismiss the covering element first (see `snap-cli snapshot --interactive`)
-# exit code: 6
-```
-
-### 4.4 Exit codes
-
-| Exit | Error codes | Meaning |
-|---|---|---|
-| `0` | — | Success |
-| `1` | `INTERNAL` | Bug (includes `daemon.log` path) |
-| `2` | `USAGE` | Invalid flags, session name, or target |
-| `3` | `BROWSER_NOT_FOUND`, `BROWSER_LAUNCH_FAILED`, `BROWSER_CRASHED` | Browser missing/failed/crashed |
-| `4` | `TIMEOUT` | Deadline exceeded (`details.phase`, `details.last_state`) |
-| `5` | `STALE_REF`, `REF_NOT_FOUND` | Run `snap-cli snapshot` |
-| `6` | `NOT_ACTIONABLE` (`hidden\|disabled\|not_editable\|unstable\|ambiguous`), `OCCLUDED` | Element cannot be acted on |
-| `7` | `NO_EFFECT` | `--expect-change` set, action ran with zero observable effect |
-| `8` | `NAVIGATION_FAILED` | `net::ERR_*`, invalid URL, aborted navigation |
-| `9` | `SESSION_NOT_FOUND`, `DAEMON_UNREACHABLE`, `PROTOCOL_MISMATCH` | `open` first, or `close --force` |
-
----
-
-## 5. Demo Form Flow & Verification Strategy
-
-- **Self-contained offline fixtures (`crates/snap-testkit/fixtures/`):**
-  - `signup.html`: email/password/terms/submit, invalid-email `role=alert`, DOM-replacing success state (`Welcome, Ada!`) — tests full happy path + detached stale ref.
-  - `traps.html`: cookie banner overlay, disabled button, no-op button, 800 ms delayed element, 300 ms animated element, `alert()` button, `target=_blank` link.
-  - `spa.html`: `pushState` route change keeping nodes + subtree re-render detaching nodes.
-  - `slow.html` + `/slow?ms=N`: navigation timeout & `networkidle`.
-- **10 automated test groups:** `flow::happy_path`, `stale::after_dom_replacement`, `stale::after_navigation` + `pushstate_keeps_refs`, `traps` (occluded/disabled/no-effect/wait/dialog), `orphans::close_leaves_nothing`, `orphans::daemon_sigkill`, `orphans::parallel_sessions` (4 concurrent), `hang::frozen_daemon` (`SIGSTOP` exits 4 in ≤3.5 s), `hang::agent_pipe_eof` (proves zero inherited stdio), and `cli_contract` (all 3 OSes, no browser needed).
-- **Benchmarks & DoD (`v0.1.0`):** `cargo xtask bench` (`hyperfine`) gates Linux warm p50 < 150 ms; stripped binary target ≤ 10 MB; zero orphan processes/temp dirs after E2E sweep; `docs/cli-reference.md` + `docs/agents.md` + `README.md` quickstart verified by `cargo xtask demo`; `v0.1.0` tagged release with all 5 Tier-1 targets + SHA256 + installers.
-
----
-
-## 6. Phased Roadmap
-
-| Phase | Target | Scope | Key Exit Criteria |
-|---|---|---|---|
-| **Phase 0 — Bootstrap & CI** | ~2–4 days | Workspace skeleton, dual license, toolchain/lints/cargo-deny, 3-OS CI, templates, throwaway 3-OS CDP/detach spike (`ADR-0001`, `ADR-0002`). | 3-OS CI green on `snap-cli --version`; spike ADRs merged (settles D2). |
-| **Phase 1 — MVP `v0.1.0`** | ~4–6 weeks | Full §3–§5 core: daemon/IPC, discovery/launch, lean CDP, `BrowserDriver` + `FakeDriver`, snapshot/refs, 10 commands, receipts, demo fixtures, E2E/orphan/hang/bench CI, docs, `dist` release. | §5 MVP DoD green on Linux + macOS E2E, 3-OS unit/contract tests, Linux p50 < 150 ms, `v0.1.0` release artifacts built. |
-| **Phase 2 — Agent Power & Daily Workflows** | `v0.2.x`–`v0.4.x` | `snapshot --diff`, `--within @eN`, `batch`, `--cdp-url` (per-target timeout for suspended tabs), `--profile`, `snap-cli install` (Chrome for Testing), tabs & iframes (`@f1e3`), storage (`storageState`), console/network ring buffers, emulation, PDF, `select`/`check`/`hover`/`type`/`upload`/`scroll`, Windows E2E. | All Phase 2 epics E2E-tested; Windows E2E green; 30-tab attach < 3 s. |
-| **Phase 3 — Mocking, Observability & Recording** | `v0.5.x`–`v0.7.x` | `route` (Fetch interception + HAR replay), `trace start/stop` (+ Playwright `.zip` interop spike), `video start/stop` (pure-Rust encoder, feature-gated if >2 MB), `record`/`codegen`. | Offline mocked fixture passes; codegen round-trips demo flow. |
-| **Phase 4 — Cross-Browser & Compat** | Post-Phase 3 | `BiDiDriver` (Firefox, WebKit if practical) behind `BrowserDriver`, JS-computed AX approximation, selective Playwright locators (`role=`, `text=`). | Demo flow passes on Firefox with documented capability matrix; zero Node.js. |
-| **Release Track** | Parallel | Private `v0.1.0` → Security audit & Go Public → `crates.io` (`v0.2+`) + OIDC Trusted Publishing → Homebrew tap (`RegieSanJuan/homebrew-tap`) → optional code signing. | Public installers + `cargo install` verified clean. |
-
-*Note on private-repo CI minutes:* Run Linux E2E on every PR; run macOS E2E (10× billing multiplier) on `main`, nightly, and `e2e-macos`-labelled PRs.
-
----
-
-## 7. Proposed GitHub Issue Breakdown
-
-### Phase 0 — `M0 Bootstrap` (4 issues)
-
-| ID | Title | Tier | Deps | Owned paths |
-|---|---|---|---|---|
-| **P0-01** | Workspace skeleton, dual licensing & repo hygiene | T1 | — | `/Cargo.toml`, `/rust-toolchain.toml`, `/LICENSE-{MIT,APACHE}`, `/README.md`, `crates/snap-cli/`, `crates/snap-testkit/`, `/xtask/` |
-| **P0-02** | CI: fmt, clippy, 3-OS test matrix, MSRV & `cargo-deny` | T2 | P0-01 | `/.github/workflows/ci.yml`, `/deny.toml`, `/.github/dependabot.yml` |
-| **P0-03** | Issue/PR templates, labels & docs skeleton | T1 | P0-01 | `/.github/ISSUE_TEMPLATE/*`, `/.github/pull_request_template.md`, `/docs/*` |
-| **P0-04** | Technical spike: launch + CDP + AXTree + detach on 3 OSes (throwaway branch `spike/cdp`) | T3 | P0-01 | `spike/` (unmerged), `/docs/adr/0001-cdp-client.md`, `/docs/adr/0002-cdp-transport.md` |
-
-### Phase 1 — `M1 MVP v0.1.0` (17 issues, dependency-ordered)
-
-```text
-P1-01 testkit ─┐
-P1-02 protocol ─┬─ P1-05 client ───────────────┐
-P1-03 session ──┤                              │
-P1-04 platform ─┴─ P1-06 browser ─ P1-07 cdp ─ P1-08 driver core ─ P1-09 daemon ─ P1-10 cli+open/status/close
-                                                     │                                   │
-                                   P1-11 snapshot engine ─ P1-12 goto+wait ─ P1-13 actions+receipts ─ P1-14 screenshot
-                                                                                         │
-                                         P1-15 E2E+orphans+hang+bench ─ P1-16 docs ─ P1-17 release v0.1.0
-```
-
-| ID | Title | Tier | Deps | Owned paths | Key verification |
+| # | Capability | Build order | What it must do | Acceptance test | Effort |
 |---|---|---|---|---|---|
-| **P1-01** | Test kit: offline fixtures, `FixtureServer` & orphan assertions | T2 | P0-01 | `crates/snap-testkit/**`, `/xtask/src/main.rs` | `cargo test -p snap-testkit` |
-| **P1-02** | IPC protocol: length-prefixed frames, messages, error & exit codes | T2 | P0-01 | `src/protocol/**` | `cargo test protocol::` (16 MiB cap, round-trip, exit map) |
-| **P1-03** | Session paths, state file, locks & stale reaper | T2 | P0-01 | `src/session/**` | `cargo test session::` (0700/0600, macOS 100B fallback, lock release) |
-| **P1-04** | Platform: detached spawn, process-tree kill & browser child setup | T3 | P0-01, P0-04 | `src/platform/**` | `cargo test platform::` on 3 OSes (survives parent group kill, escalation) |
-| **P1-05** | Client: connect, connect-or-spawn & wall-clock deadlines | T2 | P1-02..04 | `src/client/**` | `cargo test client::` against fake tokio listener |
-| **P1-06** | Browser discovery, launch & graceful shutdown | T2 | P1-04 | `src/browser/**` | Unit tests (fake FS) + Linux/macOS launch E2E |
-| **P1-07** | Lean CDP client (flattened sessions, deadlines, tolerant decode) | T3 | P0-04, P1-06 | `src/cdp/**` | `cargo test cdp::` vs mock WS server (timeouts, garbage, drops) |
-| **P1-08** | `BrowserDriver` trait, `ChromiumDriver` core & `FakeDriver` | T3 | P1-07 | `src/driver/**` | Driver E2E (`signup.html` capture, generation vs pushState, occlusion) |
-| **P1-09** | Daemon: IPC server, single-flight FIFO executor, idle & teardown | T3 | P1-02..04, P1-08 | `src/daemon/**`, `src/main.rs` | `cargo test daemon::` (`FakeDriver`: queue, cancel, idle, teardown) |
-| **P1-10** | CLI surface, text/JSON renderers, exit codes + `open`/`status`/`close` | T2 | P1-05, P1-09 | `src/cli/**`, `tests/cli_contract.rs`, `/docs/schema/snap-cli-v1.json` | 3-OS `cli_contract` + E2E `open_status_close` |
-| **P1-11** | Snapshot engine: collapse, classify, monotonic refs, filters & renderers | T3 | P1-08, P1-10 | `src/engine/{mod,refs}.rs`, `src/engine/snapshot/**` | `cargo insta test` (4 `FakeDriver` trees) + E2E text/JSON |
-| **P1-12** | `goto` (with D4 auto-start) + `wait` (all predicates) | T2 | P1-11 | `src/engine/wait.rs`, `src/cli/args.rs` | E2E `goto_*`, `wait_delayed`, `slow::goto_timeout` |
-| **P1-13** | Actions: actionability retry loop, `click`/`fill`/`press`, receipts & `--expect-change` | T3 | P1-11 | `src/engine/act/**`, `src/driver/chromium/interact.rs` | `FakeDriver` retry tests + E2E `happy_path`, `stale::*`, `traps::*` |
-| **P1-14** | `screenshot` (viewport, `--full-page`, `--target`, PNG/JPEG) | T1 | P1-11 | `src/engine/mod.rs`, `src/driver/chromium/capture.rs` | E2E PNG magic bytes & dimensions, written relative to caller cwd |
-| **P1-15** | Full E2E suite, orphan/hang tests & Linux latency bench in CI | T2 | P1-12..14 | `tests/e2e/**`, `/.github/workflows/e2e.yml`, `/xtask/src/{bench,e2e}.rs` | `cargo xtask e2e` + green CI + p50 < 150 ms |
-| **P1-16** | Docs: README quickstart, CLI reference & `<120`-line agent guide | T1 | P1-15 | `/README.md`, `/docs/{cli-reference,agents,architecture}.md` | `cargo xtask demo` matches README verbatim |
-| **P1-17** | Release pipeline (`dist`) & `v0.1.0` pre-release/release | T2 | P1-15 | `/dist-workspace.toml`, `/.github/workflows/release.yml`, `/CHANGELOG.md` | `dist plan`, `v0.1.0-rc.1` 7 archives + checksums + `--version` smoke test |
+| 1 | **Policy modes** | 4 | `inspect` allows navigation and reading and denies input, upload, `eval`, and dialog acceptance. `interact` allows the core workflow. A policy file sets custom rules. Network rules are enforced in the browser: an origin allowlist, and in `inspect` a block on requests other than GET and HEAD. A denial returns `POLICY_DENIED` naming the rule. | In `inspect`, 100% of denied command types are rejected before any input reaches the page, shown by an empty page event log. 100% of script-initiated POST, form submission, `sendBeacon`, and non-allowlisted WebSocket attempts are blocked on the fixture. 0 false denials on the read-only flow. The GET-with-side-effect fixture passes through and is reported as allowed. | 6 days |
+| 2 | **Failure classification** | 1 | The table in §4.4, with a `retryable` flag, a hint, and the observation on every failure. | Inject at least 12 distinct faults, 50 trials each. 100% map to the expected code and exit status. No failure exits 0. Every reply validates against a published JSON schema. | 3 days |
+| 3 | **Frame-scoped refs** | 5 | Refs carry frame scope through nested frames and open shadow roots and stay stable across snapshots. Anything unreachable is listed as inaccessible with a reason. A ref from a navigated frame fails as stale. | Fixture with five nesting levels, cross-origin frames, open and closed shadow roots, and a frame that navigates. 100% of targets are either actionable or reported inaccessible. Refs are identical across 100 unchanged re-snapshots. 0 wrong-frame actions in 200 trials. | 5 days |
+| 4 | **Default redaction** | 3 | On by default for password field values, configured secrets, `Authorization`, `Cookie` and `Set-Cookie` headers, and sensitive URL parameters. Applies to stdout, stderr, receipts, snapshots, the daemon log, and saved artifacts. | Plant 20 canary secrets across those four kinds. Run the full suite with verbose logging and failures. Search every byte written: 0 canaries. Document what is not covered: screenshots, visible page text, and `eval` results. | 4 days |
+| 5 | **WebSocket and SSE monitoring** | 6 | A bounded buffer per connection with an exact count of dropped frames. Filters by URL, direction, and pattern. A wait-for-message command with a deadline. An open SSE stream can be read without waiting for it to close. | Echo and ticker fixtures. Every frame up to the buffer limit is captured and the drop count is exact. Daemon memory growth stays under 20 MB across 100,000 frames. Every monitoring command returns within timeout plus 0.5 seconds. Redaction applies to frames. | 6 days |
+| 6 | **Unattended operation** | 2 | No prompt, ever. One JSON document on stdout for every command, including errors. Every command returns within its timeout plus 2 seconds. Stdin is read only when asked with `-`. | 10,000 invocations with stdin closed and no terminal, including injected faults: 100% return within bound, 100% of output parses, 0 prompts. The caller's pipes reach end-of-file while the daemon stays alive. | In core |
 
-### Phase 2–4 & Release Epics
+### What a policy mode can and cannot promise
 
-- **M2 (`Phase 2`):** **E2.1** Token economy (`snapshot --diff`, `--within`, `batch` T3) · **E2.2** Real-browser workflows (`--cdp-url` T3, `--profile`, storage/`storageState`) · **E2.3** Managed browsers (`snap-cli install` CfT T3, `doctor`) · **E2.4** Tabs & iframes (`@f1e3` T3) · **E2.5** Console & network ring buffers · **E2.6** Interaction breadth (`select`/`check`/`hover`/`type`/`upload`/`scroll`/`dialog`) · **E2.7** Emulation & PDF · **E2.8** Windows E2E.
-- **M3 (`Phase 3`):** **E3.1** Network mocking (`route` Fetch domain T3, HAR) · **E3.2** Tracing (+ Playwright `.zip` interop spike T3) · **E3.3** Video (`startScreencast` → pure-Rust WebM/GIF) · **E3.4** Action recording / codegen.
-- **M4 (`Phase 4`):** **E4.1** WebDriver BiDi driver (`BiDiDriver` T3, JS AX approx T3, Firefox) · **E4.2** Selective Playwright compatibility (`role=`/`text=` locators, `storageState`/trace parity).
-- **Release:** **R1** Security audit (T3) & Go Public · **R2** `crates.io` initial publish + OIDC Trusted Publishing · **R3** Homebrew tap (`RegieSanJuan/homebrew-tap`) & optional `scoop`/`winget` · **R4** Optional macOS notarization & Windows Authenticode.
+No mode guarantees that browsing has no side effects. The documentation and the acceptance tests say so.
+
+| Layer | Enforceable | Not enforceable |
+|---|---|---|
+| Commands the tool accepts | Refusing `click`, `fill`, `press`, `upload`, `eval`, and dialog acceptance before anything reaches the page | Nothing. This is the strong layer. |
+| Requests the page makes | Blocking by origin and by HTTP method through browser-level interception, including page scripts, form submissions, and `sendBeacon`. Refusing new WebSocket connections outside the allowlist. Bypassing service workers so their requests are visible. | A GET that changes server state. Messages on a WebSocket that is already open. Redirect chains on some paths. Anything in a browser the tool attached to and did not launch. |
+| Code the page runs | Denying the agent's own `eval` | The page's own JavaScript |
+| The machine | Nothing | Network egress. Only a container or firewall bounds that. |
+
+`inspect` means the agent cannot send input and the page cannot send requests other than GET and HEAD. It does not mean read-only.
 
 ---
 
-## 8. Packaging, Release Engineering & Guided `crates.io` Walkthrough
+## 6. Benchmark and Metric Definitions
 
-- **GitHub Releases (`dist`):** `cargo install cargo-dist --locked` → `dist init` (GitHub CI, `shell` + `powershell` installers, 5 Tier-1 targets + `x86_64/aarch64-unknown-linux-musl` static extras = 7 archives + `.sha256` checksums). While repo is private, test via `gh release download`; shell/PowerShell installers activate cleanly once public.
-- **Linux `gnu` vs `musl`:** Ship `*-linux-gnu` as Tier-1 (built on `ubuntu-22.04`, glibc 2.35 baseline) + `*-linux-musl` static extras for Alpine/distroless/older glibc (benchmark musl allocator; adopt `mimalloc` if p50 regresses >10%).
-- **Dual-license files:** Root `LICENSE-MIT` + `LICENSE-APACHE`, `license = "MIT OR Apache-2.0"`, standard Apache-2.0 contribution clause in `README.md`.
-- **`crates.io` package naming (verified 2026-12-05):** `snap-cli`/`snap_cli` is taken; **`snap-browser-cli`** (recommended), `snap-browser`, and `snapcli` are free. With `[package] name = "snap-browser-cli"` and `[[bin]] name = "snap-cli"`, users run `cargo install snap-browser-cli` and invoke `snap-cli`.
+The benchmark is the first deliverable and the instrument for every gate. Run it with `cargo xtask bench`; see [benchmarks/README.md](benchmarks/README.md). Results stay private until the owner approves publication.
 
-### Step-by-step `crates.io` publishing guide (for when you're ready)
+### 6.1 Tools under test
 
-1. **Account:** Sign in at `https://crates.io` with GitHub and verify your email in *Account Settings*.
-2. **Scoped API token (first publish only):** *Account Settings → API Tokens → New Token* (`publish-new`, `publish-update`, pattern `snap-browser-cli`, 30-day expiry) → run `cargo login` locally (stored in `~/.cargo/credentials.toml`; never commit).
-3. **Metadata check:** Confirm `description`, `license = "MIT OR Apache-2.0"`, `repository`, `readme`, ≤5 `keywords`, `categories`, `rust-version`, and `exclude` (omit fixtures).
-4. **Dry run:** `cargo package -p snap-browser-cli --list` and `cargo publish -p snap-browser-cli --dry-run`.
-5. **First publish:** `cargo publish -p snap-browser-cli` *(permanent — versions can only be yanked, never overwritten)*.
-6. **Verify:** In a clean shell, run `cargo install snap-browser-cli && snap-cli --version`.
-7. **Switch to Trusted Publishing (OIDC):** On the crate's `crates.io` settings, link `RegieSanJuan/snap-cli` + `publish.yml` so GitHub Actions publishes with zero stored tokens; then revoke the temporary step-2 token.
-8. **Future releases:** Bump version, update `CHANGELOG.md`, push tag `vX.Y.Z` → `dist` builds prebuilt binaries and `publish.yml` publishes to `crates.io`.
+| Arm | Configuration | Why |
+|---|---|---|
+| `playwright-cli/default` | Defaults | What users get |
+| `playwright-cli/settle0` | `PLAYWRIGHT_MCP_TIMEOUT_SETTLE=0` | Separates configuration from architecture |
+| `agent-browser/default` | Defaults | The native baseline |
+| `snap-cli/default` | Added in the Core stage | |
+
+Competitor versions are pinned in `benchmarks/competitors/package.json` and its lockfile. Each arm is one adapter behind a small interface: build the command for an operation, name the environment, and locate the daemon. Snap CLI is one more adapter, so its definition of done and the published benchmark are the same code.
+
+### 6.2 Fairness rules
+
+1. Every arm drives the same browser binary, recorded by path and version.
+2. Tool versions are pinned and recorded with every result.
+3. Each tool runs with its documented defaults, plus one documented tuned configuration. Both are published.
+4. The trap list and thresholds are committed before any Snap CLI result exists.
+5. Traps come from both incumbents' trackers and from each tool's strengths, including cases a new tool is likely to fail.
+6. Arms run in an order shuffled per scenario from a recorded seed.
+7. Sample sizes: at least 100 per operation for latency and at least 200 per trap, per operating system.
+8. Timing is wall clock around the whole CLI process, from a monotonic clock.
+9. A hang is no exit within the harness deadline, 60 seconds by default.
+10. Harness, fixtures, versions, raw results, and every case Snap CLI loses are published together.
+11. Maintainers of the compared tools see the results before publication.
+
+### 6.3 Metrics
+
+| Metric | Definition |
+|---|---|
+| Command latency | Wall time from spawn to exit for one command on a warm session, as p50 and p95 by nearest rank |
+| Start cost | Command latency of the tool's version flag |
+| Slow operation | Any operation whose `playwright-cli/default` p50 is 500 ms or more on that runner |
+| Freshness | Share of trials in which the next command observes an update the action triggered. Cases: a timer at 200 and 800 ms, and a `fetch` at 200 and 800 ms, with and without `Cache-Control: no-store`. |
+| Critical failure | One of five outcomes, defined below |
+| Critical failure rate | Trials with at least one critical failure, divided by trials, with a Wilson 95% interval |
+| Compatibility | Share of a fixed list of Playwright CLI invocations, taken from its help text, that are accepted and have the same effect on the fixtures |
+| Output cost | Bytes of stdout for the fixed flow. A token count names its tokenizer. |
+
+**Critical failure classes:**
+
+- **Wrong target.** An action lands on an element that stands for a different entity than the one the ref was issued for. A click that lands on an identical replacement of the same control is recorded as *retargeted* and reported separately. It is not counted as critical.
+- **False success.** Exit 0 when the action did not happen.
+- **Hang.** Rule 9.
+- **Leak.** Any session process alive 5 seconds after `close`, or after the daemon is killed and one further command and a `close` have run.
+- **Unrecoverable session.** The session stays unusable until it is killed out of band.
+
+### 6.4 Scenarios
+
+| Scenario | Measures | Implemented |
+|---|---|---|
+| `start` | Process start with no work | Yes |
+| `cold` | First `open` with no daemon, `close`, memory, and leaks after `close` | Yes |
+| `warm` | `eval`, small and large `snapshot`, `click`, `fill` on a warm session | Yes |
+| `flow` | The seven-command sign-up flow | Yes |
+| `parallel` | Four flows in parallel sessions | Yes |
+| `traps` | Occluded, disabled, no-op, replaced by an identical element, replaced by a different entity, ref after navigation, ref after `pushState`, dialog | Yes |
+| `freshness` | The freshness cases | Yes |
+| `frames` | Open and closed shadow roots, an iframe, a nested iframe, a cross-origin iframe | Yes |
+| `frozen` | A page in an infinite loop, then `snapshot`, `eval`, `close`, and reopen | Yes |
+| `daemon-kill` | The daemon is killed, then one command and a `close` | Yes |
+| Still to add before G0 | Ref after back navigation from the back/forward cache. Client killed mid-command. Late-arriving element. Slow and refused navigation. Over-long session name. Five-level frame nesting. | No |
 
 ---
 
-## 9. Open Technical Decisions for Final Sign-Off
+## 7. Gates
 
-| ID | Decision | Recommendation | Rationale |
+Thresholds are the ones the owner approved. Every gate is evaluated from raw benchmark results.
+
+### G0. Is the baseline sound and the gap real? End of the Baseline stage.
+
+| Check | Pass |
+|---|---|
+| Repeatability | p50 moves by 10% or less between two full runs, for every operation (`cargo xtask bench-compare`) |
+| The gap exists off the first machine | On Linux x64 with pinned Chrome for Testing, each of Playwright CLI and `agent-browser` shows at least one critical-failure class at a rate of 5% or more |
+
+**If neither incumbent shows any critical-failure class at 1% or more on Linux, stop.**
+
+### G1. Does the minimal core meet the targets? End of the two-week Core stage.
+
+| ID | Measure | Pass | If it fails |
 |---|---|---|---|
-| **D1** | Accept `css=<selector>` escape-hatch targets alongside `@eN` refs in MVP? | **Yes** (with actionability + receipts, no staleness guarantee) | Helps humans and scripted CI (~1 day cost) while `docs/agents.md` steers coding agents to `@eN` refs. |
-| **D2** | CDP transport for launched browsers: WebSocket (`--remote-debugging-port=0`) vs `--remote-debugging-pipe`? | **WebSocket in MVP** behind internal `Transport` seam; evaluate pipe in Phase 2 via spike P0-04 | One transport shared with `--cdp-url`; pipe can later give macOS kernel-level orphan guarantees without opening a localhost port. |
-| **D3** | `crates.io` package name (`[[bin]] name = "snap-cli"` stays unchanged) | **`snap-browser-cli`** | Verified free today, descriptive, avoids confusion with existing `snap_cli`. |
-| **D4** | Should `goto` auto-start a session with defaults when none exists? | **Yes, `goto` only** (`auto_started: true` in receipt; other commands return `SESSION_NOT_FOUND`) | Saves agents a round-trip on the most common first step without letting `click`/`fill` silently spawn browsers. |
+| S1 | Slow operations against `playwright-cli/default` | p50 and p95 each at most half | Stop |
+| S2 | Every core operation against `playwright-cli/settle0` | p50 strictly lower | Continue only with owner sign-off |
+| S3 | Every core operation against `agent-browser/default` | p50 at most the larger of 1.5 times and plus 10 ms. Cold `open` at most 1.25 times. | Continue only with owner sign-off |
+| F1 | Freshness on `fetch` and navigation cases | Within 2 percentage points of `playwright-cli/default` | Stop |
+| F2 | Freshness on timer cases | Reported. With `--settle 500`, at least equal to `playwright-cli/default`. | Report it |
+| R1 | Wrong target, false success, hang, leak after `close` | 0 observed in at least 200 trials per case, per operating system | Stop |
+| R2 | Overall critical failure rate | At most half the stronger incumbent's, with Wilson 95% intervals that do not overlap | Stop |
+| R3 | No regression | No trap that Snap CLI fails and both incumbents pass | Stop |
+| R4 | Core flow | Succeeds in at least 99.5% of 1,000 runs per operating system | Stop |
+| C1 | Compatibility | At least 95% of the core invocation list | Fix before proceeding |
+
+### G2. Launch capabilities
+
+Each capability in §5 passes its acceptance test, and the full G1 suite still passes afterward.
+
+### G3. Platforms and distribution
+
+The G1 and G2 suites pass on Windows x64. Binaries are signed. Install needs no interaction and no Node.
+
+### G4. Adoption and real-site validation
+
+| Stage | When | Test | Pass | Fail |
+|---|---|---|---|---|
+| V1. Own use | Core and Capabilities stages | The owner aliases Snap CLI in place of Playwright CLI for ten working days and logs every fallback | At least 90% of sessions finish with no fallback, and no critical failure | Under 70% |
+| V2. Skill transfer | End of the Core stage | An agent given only Playwright CLI's skill file completes fixture tasks through Snap CLI. At least 30 runs per task, same model for both tools. | Task success at least 95% of what the agent achieves with Playwright CLI | Under 85% |
+| V3. Interviews | Capabilities stage | Eight private conversations with people who run browser tools inside harnesses or CI | At least 5 of 8 report a critical-failure class in the last 90 days and agree to a trial | Fewer than 3 |
+| V4. Real sites | After G2 | The private validation described below | Flow success at least equal to Playwright CLI on every project, and no critical failure | Any critical failure |
+| V5. Private trials | After G2 | Three teams run it in CI for two weeks | At least 2 keep it enabled and report fewer critical failures than before | 0 keep it |
+| V6. Public | After the owner approves publication | The benchmark and tool are public for 60 days | At least 3 independent benchmark reproductions, and either 25 outside issue or pull-request authors or 500 stars | None of these |
+
+**Real-site validation (V4).** The public benchmark stays self-contained and uses only the fixtures in this repository. A second, private stage runs equivalent flows across all arms against the owner's own web projects. The owner has authorized it and nothing is run or changed in those projects before G2.
+
+- **Candidates:** two Vite sites that already have Playwright tests, and four further sites and one internal application held as reserves. Project names are kept out of this repository.
+- **Pinning:** each project is built from a recorded revision and served locally or from an isolated staging copy.
+- **Scenarios:** reuse each project's existing Playwright test scenarios, covering navigation, responsive interactions, forms, dynamic re-rendering, and the paths their CI already exercises.
+- **State-changing actions** use synthetic accounts and isolated fixtures only.
+- **Nothing proprietary is published:** no site content, credentials, or identifiable traces leave the private results. Only aggregate pass and failure counts may be quoted, and only with the owner's approval.
+
+---
+
+## 8. Roadmap
+
+| Stage | Duration (estimate) | Delivers | Gate |
+|---|---|---|---|
+| **Baseline** | 1 week | The tool-neutral benchmark, the committed trap list and thresholds, and baseline results for the three incumbent arms on Linux and macOS | G0 |
+| **Core** | 2 weeks | The nine core commands on Linux and macOS, with deadlines, typed errors, an output cap, strict refs, and the reaper. The `snap-cli` arm's results. | G1, V1, V2 |
+| **Capabilities** | 4 to 6 weeks | In order: failure classification, unattended operation, default redaction, policy modes, frame-scoped refs, WebSocket and SSE monitoring | G2, V3 |
+| **Platforms** | 2 to 3 weeks | Windows, signing, installers | G3 |
+| **Launch** | After owner approval | Real-site validation, private trials, public benchmark, public release | G4 |
+| **Later** | Not scheduled | See §11 | |
+
+Total to launch is 9 to 12 weeks if every gate passes first time, which is unlikely.
+
+**Where the work stands:** the Baseline stage has a working foundation. The benchmark runs the three incumbent arms through ten scenarios on macOS and writes raw results. Remaining G0 work is listed in §9 under #5 and #19.
+
+---
+
+## 9. Issue Disposition
+
+This is a proposal. GitHub is changed only by the coordinator. Proposed milestones: **Baseline (G0)**, **Core (G1)**, **Launch capabilities (G2)**, **Platforms (G3)**, **Launch (G4)**, **Later**. Proposed labels: `stage:baseline`, `stage:core`, `stage:capabilities`, `stage:platforms`, `stage:launch`, `stage:later`, and `benchmark`, alongside the existing `tier:*` labels. The old `phase:*` labels stay on closed issues as history.
+
+### 9.1 Completed work, kept as it is
+
+| Issue | Title | Disposition |
+|---|---|---|
+| [#1](https://github.com/RegieSanJuan/snap-cli/issues/1) | P0-01 Workspace skeleton, dual licensing & repo hygiene | Closed. Keep. |
+| [#2](https://github.com/RegieSanJuan/snap-cli/issues/2) | P0-02 CI: fmt, clippy, 3-OS test matrix, MSRV & cargo-deny | Closed. Keep. |
+| [#3](https://github.com/RegieSanJuan/snap-cli/issues/3) | P0-03 Issue/PR templates, labels & docs skeleton | Closed. Keep. |
+| [#4](https://github.com/RegieSanJuan/snap-cli/issues/4) | P0-04 Technical spike: launch, CDP, AXTree & process detach | Closed. Keep. ADRs 0001 to 0003 remain in force. |
+| [#8](https://github.com/RegieSanJuan/snap-cli/issues/8) | P1-04 Platform layer | Closed. Keep. Reused unchanged. |
+| [#10](https://github.com/RegieSanJuan/snap-cli/issues/10) | P1-06 Browser discovery, launch & shutdown | Closed. Keep. Reused unchanged. |
+| PRs [#40](https://github.com/RegieSanJuan/snap-cli/pull/40) to [#45](https://github.com/RegieSanJuan/snap-cli/pull/45) | Merged | History retained. |
+| PRs [#46](https://github.com/RegieSanJuan/snap-cli/pull/46), [#47](https://github.com/RegieSanJuan/snap-cli/pull/47) | Dependabot updates | Review and merge as routine maintenance. |
+
+### 9.2 Open issues, in execution order
+
+| Order | Issue | Action | Proposed title | Acceptance criteria | Milestone and labels | Depends on |
+|---|---|---|---|---|---|---|
+| — | [#48](https://github.com/RegieSanJuan/snap-cli/issues/48) | Keep as the tracking issue | Roadmap: benchmark-first Snap CLI redesign and launch gates | Checklist mirrors §8. Links every issue below. | None | — |
+| 1 | [#5](https://github.com/RegieSanJuan/snap-cli/issues/5) | **Revise.** Foundation implemented in this branch. | Baseline: tool-neutral fixtures, fixture server, bounded process runner and scoped cleanup | Fixture server and pages, deadline-bounded runner, process-tree observation, adapters for the pinned incumbents, and their tests are merged. The remaining scenarios in §6.4 are added. Process observation is verified on Linux. | Baseline (G0) · `stage:baseline`, `benchmark`, `tier:T2` | — |
+| 2 | [#19](https://github.com/RegieSanJuan/snap-cli/issues/19) | **Revise.** Runner implemented in this branch. | Baseline: benchmark runner, raw results, and the G0 runs on Linux and macOS | `cargo xtask bench --profile g0` runs on hosted Linux x64 and macOS arm64 with pinned Chrome for Testing. Two full runs differ by 10% or less in p50. Raw results, metadata, and report are archived. The G0 decision is recorded. | Baseline (G0) · `stage:baseline`, `benchmark`, `tier:T2` | #5 |
+| 3 | [#11](https://github.com/RegieSanJuan/snap-cli/issues/11) | **Reuse as it is.** Work exists unmerged at `820b40e`. | P1-07: Lean custom CDP client (unchanged) | The existing branch is reviewed and merged with its history. `cargo test cdp::` passes on three operating systems. | Core (G1) · `stage:core`, `tier:T3` | G0 passed |
+| 4 | [#6](https://github.com/RegieSanJuan/snap-cli/issues/6) | **Revise** | Core: IPC protocol with classified errors and exit codes | Framed JSON requests and replies. The error type carries class, code, retry hint, and observation as in §4.4. Round-trip and size-cap tests pass. | Core (G1) · `stage:core`, `tier:T2` | — |
+| 5 | [#7](https://github.com/RegieSanJuan/snap-cli/issues/7) | **Revise** | Core: session paths, state, locks and the stale-session reaper | Unix paths and permissions as designed. After a daemon is killed, the next command reaps the old browser, verified by marker. The `daemon-kill` scenario shows 0 survivors. | Core (G1) · `stage:core`, `tier:T2` | — |
+| 6 | [#9](https://github.com/RegieSanJuan/snap-cli/issues/9) | **Reuse as it is** | P1-05: Client connect-or-spawn and wall-clock deadlines (unchanged) | As written. Every client call returns within deadline plus 2 seconds. | Core (G1) · `stage:core`, `tier:T2` | #6, #7 |
+| 7 | [#12](https://github.com/RegieSanJuan/snap-cli/issues/12) | **Revise** | Core: `BrowserDriver`, `ChromiumDriver` and `FakeDriver` with event-driven settling | The driver waits for the navigation and requests an action starts, with a fixed wait available. Node handles carry frame scope. Driver tests pass against the fixtures. | Core (G1) · `stage:core`, `tier:T3` | #11 |
+| 8 | [#13](https://github.com/RegieSanJuan/snap-cli/issues/13) | **Reuse as it is** | P1-09: Session daemon (unchanged) | As written. The caller's pipes reach end-of-file while the daemon stays alive. | Core (G1) · `stage:core`, `tier:T3` | #6, #7, #12 |
+| 9 | [#14](https://github.com/RegieSanJuan/snap-cli/issues/14) | **Revise** | Core: Playwright-CLI-shaped command front end with Snap CLI structured output | Commands, flags, and `-s=<name>` as in §4. `--json` on every command. Exit codes by class. `open` and `close` work end to end. | Core (G1) · `stage:core`, `tier:T2` | #9, #13 |
+| 10 | [#15](https://github.com/RegieSanJuan/snap-cli/issues/15) | **Revise** | Core: snapshot engine with Playwright CLI ref grammar and a default output cap | Refs are `eN` and frame-prefixed, stable across unchanged snapshots, and stale after replacement. Output is capped at 12,000 characters by default with a notice. | Core (G1) · `stage:core`, `tier:T3` | #12, #14 |
+| 11 | [#17](https://github.com/RegieSanJuan/snap-cli/issues/17) | **Revise** | Core: `click`, `fill`, `check`, `press` with actionability checks, strict refs and receipts | Occluded and disabled targets fail with the covering element named. A replaced element fails as stale. Receipts report what changed. | Core (G1) · `stage:core`, `tier:T3` | #15 |
+| 12 | [#16](https://github.com/RegieSanJuan/snap-cli/issues/16) | **Split** | Core: `goto` and `eval`. The `wait` predicates move to a later issue. | `goto` and `eval` work end to end with deadlines. `wait` is not part of the core. | Core (G1) · `stage:core`, `tier:T2` | #14 |
+| 13 | New A | **New.** No existing issue covers it. | Core: Snap CLI benchmark adapter, compatibility list, and the G1 gate run | The `snap-cli/default` arm exists. The compatibility list is committed. `--profile g0` plus 1,000 flows run on Linux and macOS. Every G1 row is evaluated and the decision is recorded. | Core (G1) · `stage:core`, `benchmark`, `tier:T2` | #11 to #17 |
+| 14 | New B | **New** | Capabilities: failure classification acceptance suite | The fault-injection suite of capability 2 passes. The JSON schema is published in `docs/schema/`. | Launch capabilities (G2) · `stage:capabilities`, `tier:T2` | G1 passed |
+| 15 | New C | **New** | Capabilities: unattended operation acceptance | The 10,000-invocation test of capability 6 passes with no terminal and stdin closed. | Launch capabilities (G2) · `stage:capabilities`, `tier:T2` | New B |
+| 16 | New D | **New** | Capabilities: default redaction of secrets in output, logs and artifacts | The canary test of capability 4 passes. Uncovered surfaces are documented. | Launch capabilities (G2) · `stage:capabilities`, `tier:T2` | New B |
+| 17 | New E | **New** | Capabilities: `inspect` and `interact` policy modes with enforceable network rules | The policy matrix of capability 1 passes. The boundaries table in §5 is in the user documentation. | Launch capabilities (G2) · `stage:capabilities`, `tier:T3` | New B, New D |
+| 18 | [#25](https://github.com/RegieSanJuan/snap-cli/issues/25) | **Split.** Frames stay. Tabs move to #27. | Capabilities: frame-scoped refs across nested frames and open shadow roots | The acceptance test of capability 3 passes. | Launch capabilities (G2) · `stage:capabilities`, `tier:T3` | #15 |
+| 19 | [#26](https://github.com/RegieSanJuan/snap-cli/issues/26) | **Revise.** Console and HTTP buffers move to Later. | Capabilities: bounded WebSocket and SSE monitoring | The acceptance test of capability 5 passes. | Launch capabilities (G2) · `stage:capabilities`, `tier:T3` | New C, New D |
+| 20 | [#18](https://github.com/RegieSanJuan/snap-cli/issues/18) | **Defer** to the end of Capabilities | Capabilities: `screenshot` and the remaining pre-launch commands | The commands listed as "before launch" in §4.2 pass the compatibility list. | Launch capabilities (G2) · `stage:capabilities`, `tier:T1` | G1 passed |
+| 21 | [#29](https://github.com/RegieSanJuan/snap-cli/issues/29) | **Reuse**, retitled | Platforms: Windows verification of the G1 and G2 suites | Both suites pass on Windows x64, including pipe permissions and Job-object containment. | Platforms (G3) · `stage:platforms`, `tier:T2` | G2 passed |
+| 22 | [#39](https://github.com/RegieSanJuan/snap-cli/issues/39) | **Revise.** Signing is required, not optional. | Platforms: signed binaries for macOS and Windows | Release binaries are notarized on macOS and Authenticode-signed on Windows. | Platforms (G3) · `stage:platforms`, `release`, `tier:T2` | #21 |
+| 23 | [#21](https://github.com/RegieSanJuan/snap-cli/issues/21) | **Reuse as it is** | P1-17: Release engineering (unchanged) | As written, with unattended installers. | Platforms (G3) · `stage:platforms`, `release`, `tier:T2` | #29 |
+| 24 | [#20](https://github.com/RegieSanJuan/snap-cli/issues/20) | **Revise** | Launch: README quickstart, CLI reference, agent guide, and policy boundaries | Documents match the shipped commands. The agent guide is under 120 lines. | Launch (G4) · `stage:launch`, `tier:T1` | G3 passed |
+| 25 | [#36](https://github.com/RegieSanJuan/snap-cli/issues/36) | **Revise.** The repository is already public. | Launch: pre-release security review | IPC permissions, token handling, redaction, and policy enforcement are reviewed. Findings are fixed or documented. | Launch (G4) · `stage:launch`, `release`, `tier:T3` | G3 passed |
+| 26 | New F | **New** | Launch: adoption and real-site validation (V1 to V6) | Each stage in §7 G4 is run and its result recorded. Private results stay private. | Launch (G4) · `stage:launch`, `tier:T2` | G2 passed |
+| 27 | [#37](https://github.com/RegieSanJuan/snap-cli/issues/37) | **Reuse as it is** | R2: crates.io publishing (unchanged) | As written. | Launch (G4) · `stage:launch`, `release`, `tier:T2` | #36 |
+
+### 9.3 Deferred until after launch
+
+Each stays open under the **Later** milestone with `stage:later`, and is reopened for scheduling only on evidence of demand.
+
+| Issue | Title | Reason |
+|---|---|---|
+| [#22](https://github.com/RegieSanJuan/snap-cli/issues/22) | E2.1 Token economy: snapshot diff, scoping, batch | The default output cap is in the core. The rest is breadth. |
+| [#23](https://github.com/RegieSanJuan/snap-cli/issues/23) | E2.2 Attach, persistent profiles, storage state | Attach weakens containment and policy. Not part of the launch claim. |
+| [#24](https://github.com/RegieSanJuan/snap-cli/issues/24) | E2.3 Managed browsers: install and doctor | System browsers and pinned CI browsers cover launch. |
+| [#27](https://github.com/RegieSanJuan/snap-cli/issues/27) | E2.6 Interaction breadth | Absorbs tabs from #25, the `wait` predicates from #16, and the locators from #35. |
+| [#28](https://github.com/RegieSanJuan/snap-cli/issues/28) | E2.7 Emulation & PDF | Advanced mobile is after launch by decision R4. |
+| [#30](https://github.com/RegieSanJuan/snap-cli/issues/30) | E3.1 Network interception, mocking & HAR | Policy modes use interception for enforcement only. |
+| [#31](https://github.com/RegieSanJuan/snap-cli/issues/31) | E3.2 Tracing | Breadth. |
+| [#32](https://github.com/RegieSanJuan/snap-cli/issues/32) | E3.3 Video | Breadth. |
+| [#33](https://github.com/RegieSanJuan/snap-cli/issues/33) | E3.4 Recording and codegen | Retitle to "POM-oriented recording and codegen". After launch by decision R4. |
+| [#34](https://github.com/RegieSanJuan/snap-cli/issues/34) | E4.1 WebDriver BiDi driver for Firefox | No second driver until one is funded. |
+| [#38](https://github.com/RegieSanJuan/snap-cli/issues/38) | R3 Homebrew, Scoop, WinGet | After the first signed release. |
+
+### 9.4 Superseded
+
+| Issue | Title | Superseded by | Note |
+|---|---|---|---|
+| [#35](https://github.com/RegieSanJuan/snap-cli/issues/35) | E4.2 Selective Playwright compatibility layer | #14 and New A | Compatibility is now the core command surface. Close with links after #14 is revised. The `role=` and `text=` locators move to #27. |
+
+BDD wrappers have no issue and none is proposed. No request for them appears in either incumbent's tracker.
+
+---
+
+## 10. Packaging and Release
+
+- **GitHub Releases** through `dist`: archives with SHA-256 checksums and shell and PowerShell installers for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `x86_64-pc-windows-msvc`, plus static `musl` builds for Linux.
+- **Signing** is required before launch (gate G3): notarization on macOS and Authenticode on Windows. Unsigned binaries are a recurring install complaint against the native incumbent.
+- **`crates.io`:** package `snap-browser-cli`, binary `snap-cli`. First publish with a scoped, short-lived token, then switch to OIDC Trusted Publishing and revoke the token.
+- **Publishing steps:** check metadata, run `cargo publish -p snap-browser-cli --dry-run`, publish, verify with a clean `cargo install snap-browser-cli && snap-cli --version`, then link the repository for Trusted Publishing.
+
+---
+
+## 11. After Launch
+
+| Item | Why it waits |
+|---|---|
+| POM-oriented recording and codegen | Real demand, in the test-authoring use case. A different audience from harness and CI builders. |
+| Advanced mobile | Emulation exists in both incumbents. Real-device support is where the native incumbent has its most persistent open defects. |
+| BDD wrappers | No request in either tracker. |
+| Tabs, storage, attach, mocking, tracing, video, a second browser engine | Feature breadth. Each needs evidence of demand from the audience in §1. |
+
+---
+
+## 12. Open Technical Questions
+
+| ID | Question | How it is settled |
+|---|---|---|
+| T1 | Does Chromium exit when its debugging pipe closes? ADR 0002's spike saw Edge exit on macOS. Playwright CLI, which also uses a pipe, left the Edge root alive after its daemon died. | A spike at the start of the Core stage, before pipe transport is relied on for containment. |
+| T2 | Do the incumbents' critical failures reproduce on Linux with Chrome for Testing? | Gate G0. |
+| T3 | How closely must the snapshot text match Playwright CLI's for skill transfer to pass? | Stage V2. |
+| T4 | Will the incumbents close the gaps first? A strict-refs option for `agent-browser` is an open pull request, and Microsoft has said it will add WebSocket inspection. | Gate R2 is measured against whatever the incumbents ship at the time. |
