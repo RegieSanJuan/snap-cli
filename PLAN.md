@@ -230,7 +230,7 @@ Evidence does not come from the tool under test. What happened in the page is re
 - **Wrong target.** An action lands on an element other than the one the ref was issued for. This includes a replacement with the same role, name, and meaning, because a tool cannot know that a look-alike means the same thing. Such a click is also tagged `retargeted`, as a descriptive subtype. A click that lands on a covering element or in the wrong frame is a wrong target whatever the exit status.
 - **False success.** Exit 0 when the action did not happen.
 - **Hang.** Rule 10.
-- **Leak.** Any session process or browser profile directory still present 5 seconds after `close`, or 5 seconds after the daemon was killed and one further command had run. The count after a final `close` is recorded beside the second measure.
+- **Leak.** Any session process or browser profile directory still present 5 seconds after `close`, or 5 seconds after the daemon was killed and one further command had run. The count after a final `close` is recorded beside the second measure. A session process is the tool's daemon, or a process beneath it that runs from the shared browser's own files or uses the run's private directories. Another program the browser started, such as its vendor's updater, is never signalled and is not counted. If one is still running at the 5 second mark the check is inconclusive.
 - **Unrecoverable session.** Three consecutive commands fail, and the tool's own `close` and reopen do not restore service.
 
 ### 6.4 Metrics and aggregation
@@ -248,7 +248,7 @@ Evidence does not come from the tool under test. What happened in the page is re
 
 **Which trials the rate covers.** The cases of the `cold`, `flow`, `traps`, `frames`, `frozen`, and `daemon-kill` scenarios, each with the same number of trials. Inconclusive trials are in neither the numerator nor the denominator and are reported beside them. The `parallel` scenario is excluded because the four flows of a round share a machine and are not independent trials. The warm batches and the freshness cases are measurements and have their own tables.
 
-**When a run counts for a gate.** `cargo xtask bench-report <run> --gate` decides, and fails closed. A run is not eligible if a result line is corrupt or missing, a record has an unknown type, verdict, or class, the run did not finish, the profile is not `g0`, arms, scenarios, or trial counts were chosen by hand, a tool's version differs from its pin, the harness was not at a clean commit, or any rate case has fewer than 200 conclusive trials for a primary arm.
+**When a run counts for a gate.** `cargo xtask bench-report <run> --gate` decides, and fails closed. A run is not eligible if a result line is corrupt or missing, a record has an unknown type, verdict, or class, the run did not finish, the profile is not `g0`, arms, scenarios, or trial counts were chosen by hand, a tool's version differs from its pin, the browser executable's hash at the end of the run differs from the one at the start, the harness was not at a clean commit, or any rate case has fewer than 200 conclusive trials for a primary arm.
 
 ### 6.5 Scenarios
 

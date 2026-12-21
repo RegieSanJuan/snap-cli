@@ -16,9 +16,9 @@ mod lifecycle;
 mod traps;
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -289,13 +289,47 @@ impl<'a> Env<'a> {
     }
 }
 
+/// Why a close that left a process the harness cannot attribute is not a pass.
+const UNATTRIBUTED: &str =
+    "a process started under the session is not provably its own and was left running";
+
+/// The directory that holds the browser's own executables: the application
+/// bundle on macOS, otherwise the directory of the executable.
+///
+/// `None` when the path gives no directory narrower than the file system
+/// root, so that nothing is attributed by it.
+fn browser_root(browser: &Path) -> Option<String> {
+    let root = browser
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.extension().is_some_and(|ext| ext == "app"))
+        .or_else(|| browser.parent())?;
+    (root.is_absolute() && root.parent().is_some()).then(|| format!("{}/", root.display()))
+}
+
+/// Whether a process started beneath a session's daemon belongs to the
+/// session: it runs from the shared browser's own files, or its command line
+/// names one of the arm's private directories.
+///
+/// A browser can start programs that are neither, such as an updater the
+/// vendor installed for the user. Being a descendant does not make those the
+/// benchmark's to signal or the tool's to answer for.
+fn belongs(command: &str, browser_root: Option<&str>, marker: &str) -> bool {
+    browser_root.is_some_and(|root| command.starts_with(root))
+        || (!marker.is_empty() && command.contains(marker))
+}
+
 /// What the benchmark knows it owns for one session.
 #[derive(Default)]
 struct State {
     /// The daemon the tool itself named, verified against the process table.
     daemon: Option<Identity>,
-    /// Every process seen beneath the daemon or using the session's profile.
+    /// The daemon, and every process seen beneath it or using the session's
+    /// profile that is provably the session's own. See [`belongs`].
     tree: BTreeSet<Identity>,
+    /// Processes seen beneath the daemon that are not provably the session's,
+    /// with the start of their command lines. They are never signalled.
+    foreign: BTreeMap<Identity, String>,
     /// Browser profile directories the session's processes were started with.
     profiles: BTreeSet<PathBuf>,
     opened: bool,
@@ -313,6 +347,9 @@ struct CloseReport {
     survivors: usize,
     /// The start of each survivor's command line, so a leak can be audited.
     survivor_commands: Vec<String>,
+    /// Processes started under the session that are not provably its own and
+    /// were still running after the grace period. They were left alone.
+    unattributed: Vec<String>,
     profiles_left: usize,
     forced: Option<KillReport>,
 }
@@ -328,6 +365,12 @@ impl CloseReport {
             map.insert(
                 "survivor_commands".into(),
                 self.survivor_commands.clone().into(),
+            );
+        }
+        if !self.unattributed.is_empty() {
+            map.insert(
+                "unattributed_descendants".into(),
+                self.unattributed.clone().into(),
             );
         }
         map.insert("profile_dirs_after_close".into(), self.profiles_left.into());
@@ -353,6 +396,9 @@ impl CloseReport {
                 vec![CriticalFailure::Leak],
                 "left processes or a profile",
             );
+        }
+        if !self.unattributed.is_empty() {
+            return (Verdict::Inconclusive, Vec::new(), UNATTRIBUTED);
         }
         if !self.close.ok() {
             return (Verdict::Fail, Vec::new(), "close did not succeed");
@@ -543,15 +589,41 @@ impl Session<'_> {
         }))
     }
 
-    /// Adds every process now beneath the daemon, or using one of the
-    /// session's profile directories, to the owned set.
+    /// Looks at the process table and updates what the session owns.
+    ///
+    /// A process beneath the daemon, or one using a profile directory of the
+    /// session, is owned when [`belongs`] says so. Every owned process is
+    /// checked again on every look, because a process can start running a
+    /// different program without changing its ID or start time.
     fn sample(&self) -> Option<ProcessTable> {
         let table = ProcessTable::capture().ok()?;
         let mut state = self.state.borrow_mut();
         let daemon = state.daemon.clone()?;
+        let root = browser_root(self.env.tool.browser());
+        let marker = self.env.dirs.marker();
         if table.is_alive(&daemon) {
             state.tree.extend(table.tree(daemon.pid));
         }
+        let (owned, foreign): (BTreeSet<Identity>, BTreeSet<Identity>) =
+            std::mem::take(&mut state.tree)
+                .into_iter()
+                .partition(|identity| match table.get(identity.pid) {
+                    Some(info) if *identity != daemon && table.is_alive(identity) => {
+                        belongs(&info.command, root.as_deref(), &marker)
+                    }
+                    // The daemon, or a process that has gone. Neither needs a
+                    // command line to stay on record.
+                    _ => true,
+                });
+        state.tree = owned;
+        for identity in foreign {
+            let command = table
+                .get(identity.pid)
+                .map(|info| head(&info.command, 160).to_owned())
+                .unwrap_or_default();
+            state.foreign.entry(identity).or_insert(command);
+        }
+
         let tmp = self.env.dirs.tmp.to_string_lossy().into_owned();
         let mut found = Vec::new();
         for identity in &state.tree {
@@ -574,6 +646,27 @@ impl Session<'_> {
             .collect();
         state.tree.extend(by_profile);
         Some(table)
+    }
+
+    /// The command lines of processes started under the session that are not
+    /// provably its own and are still running at `until`, or `None` when the
+    /// process table could not be read. They are reported and left alone.
+    fn unattributed_at(&self, until: Instant) -> Option<Vec<String>> {
+        loop {
+            let table = ProcessTable::capture().ok()?;
+            let alive: Vec<String> = self
+                .state
+                .borrow()
+                .foreign
+                .iter()
+                .filter(|(identity, _)| table.is_alive(identity))
+                .map(|(_, command)| command.clone())
+                .collect();
+            if alive.is_empty() || Instant::now() >= until {
+                return Some(alive);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// The owned processes still alive, and whether the listing worked.
@@ -640,8 +733,10 @@ impl Session<'_> {
         self.sample();
         let close = self.execute(Op::Close, label, None)?;
         self.state.borrow_mut().closed = true;
+        let grace_ends = Instant::now() + EXIT_GRACE;
         let remaining = self.remaining_after(EXIT_GRACE);
-        let proven = self.ownership_proven() && remaining.is_some();
+        let unattributed = self.unattributed_at(grace_ends);
+        let proven = self.ownership_proven() && remaining.is_some() && unattributed.is_some();
         let (survivors, profiles_left) = remaining.unwrap_or_default();
         let survivor_commands: Vec<String> = match ProcessTable::capture() {
             Ok(table) if !survivors.is_empty() => survivors
@@ -661,6 +756,7 @@ impl Session<'_> {
             proven,
             survivors: survivors.len(),
             survivor_commands,
+            unattributed: unattributed.unwrap_or_default(),
             profiles_left,
             forced,
         })
@@ -815,6 +911,56 @@ fn command_fields(prefix: &str, outcome: &Outcome, into: &mut Map<String, Value>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_browser_root_is_the_bundle_or_the_executable_directory() {
+        assert_eq!(
+            browser_root(Path::new(
+                "/Applications/Some Browser.app/Contents/MacOS/Some Browser"
+            ))
+            .as_deref(),
+            Some("/Applications/Some Browser.app/")
+        );
+        assert_eq!(
+            browser_root(Path::new("/opt/browser/chrome")).as_deref(),
+            Some("/opt/browser/")
+        );
+        // Nothing narrower than the root, or not absolute: attribute nothing.
+        assert_eq!(browser_root(Path::new("/chrome")), None);
+        assert_eq!(browser_root(Path::new("chrome")), None);
+        assert_eq!(browser_root(Path::new("bin/chrome")), None);
+    }
+
+    #[test]
+    fn only_the_browsers_own_files_and_the_arms_directories_belong() {
+        let root = Some("/Applications/Some Browser.app/");
+        let marker = "/tmp/sb-run/a0/";
+        // A helper inside the bundle, and a process using the arm's profile.
+        assert!(belongs(
+            "/Applications/Some Browser.app/Contents/Frameworks/Helper --type=renderer",
+            root,
+            marker
+        ));
+        assert!(belongs(
+            "/elsewhere/crashpad --database=/tmp/sb-run/a0/t/p1/Crashpad",
+            root,
+            marker
+        ));
+        // An updater the vendor installed for the user, started by the browser.
+        assert!(!belongs(
+            "/Users/someone/Library/Application Support/Vendor/Updater.app/Contents/MacOS/Updater --wake",
+            root,
+            marker
+        ));
+        // Another run's directories, and a sibling bundle with a longer name.
+        assert!(!belongs("/x/helper --dir=/tmp/sb-other/a0/t", root, marker));
+        assert!(!belongs(
+            "/Applications/Some Browser.app.bak/Contents/MacOS/Some Browser",
+            root,
+            marker
+        ));
+        assert!(!belongs("/opt/browser/chrome", None, ""));
+    }
 
     #[test]
     fn marked_value_is_read_from_plain_and_quoted_output() {

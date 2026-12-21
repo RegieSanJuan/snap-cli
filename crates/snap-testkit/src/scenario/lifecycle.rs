@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde_json::Map;
 
-use super::{EXIT_GRACE, Env, KILL_CONFIRM, Scenario, command_fields, marked};
+use super::{EXIT_GRACE, Env, KILL_CONFIRM, Scenario, UNATTRIBUTED, command_fields, marked};
 use crate::adapter::{Op, find_ref};
 use crate::metrics::{CriticalFailure, Verdict};
 use crate::process::{Identity, kill_owned};
@@ -199,6 +199,8 @@ pub(super) fn daemon_kill(env: &Env<'_>, trials: usize) -> io::Result<()> {
                 Verdict::Fail,
                 "processes or a profile remained after the final close",
             )
+        } else if !report.unattributed.is_empty() {
+            (Verdict::Inconclusive, UNATTRIBUTED)
         } else if !usable {
             (Verdict::Fail, "the reopened session was not usable")
         } else {

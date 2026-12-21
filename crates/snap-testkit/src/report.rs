@@ -103,6 +103,11 @@ pub struct Integrity {
     /// sweep had to kill.
     pub cleanup_events: usize,
     pub swept_processes: usize,
+    /// Trials in which a process started under the session was not provably
+    /// the session's own. It was left running and the trial is inconclusive.
+    pub unattributed: usize,
+    /// The hash of the browser executable when the run completed.
+    pub browser_sha256_at_end: Option<String>,
     /// Sessions whose tool started a browser other than the shared one.
     pub wrong_browser: usize,
     /// Arms after which a system credential prompt helper was running.
@@ -186,11 +191,19 @@ impl Report {
                             .push(record);
                     }
                 }
-                Some("trial") => trials
-                    .entry((field("arm"), field("scenario"), field("case")))
-                    .or_default()
-                    .push(record),
-                Some("complete") => integrity.complete = true,
+                Some("trial") => {
+                    integrity.unattributed +=
+                        usize::from(record["observed"]["unattributed_descendants"].is_array());
+                    trials
+                        .entry((field("arm"), field("scenario"), field("case")))
+                        .or_default()
+                        .push(record);
+                }
+                Some("complete") => {
+                    integrity.complete = true;
+                    integrity.browser_sha256_at_end =
+                        record["browser_sha256"].as_str().map(str::to_owned);
+                }
                 Some("cleanup") => integrity.cleanup_events += 1,
                 Some("sweep") => {
                     integrity.swept_processes +=
@@ -327,6 +340,14 @@ impl Report {
                 out,
                 "\nCleanup had work to do: {} sessions closed on an error path, {} leftover processes killed by the final sweep.",
                 self.integrity.cleanup_events, self.integrity.swept_processes
+            );
+        }
+
+        if self.integrity.unattributed > 0 {
+            let _ = writeln!(
+                out,
+                "\n{} trial(s) saw a process started under the session that is not provably the session's own, such as an updater the browser's vendor installed. It was left running, its command line is in the trial record, and the trial is inconclusive.",
+                self.integrity.unattributed
             );
         }
 

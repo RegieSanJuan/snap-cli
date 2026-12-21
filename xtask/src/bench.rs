@@ -502,7 +502,13 @@ pub fn run(args: &[String]) -> CliResult {
         ));
     }
     recorder
-        .write(json!({"type": "complete", "scenarios": scenarios.len(), "arms": tools.len()}))
+        .write(json!({
+            "type": "complete",
+            "scenarios": scenarios.len(),
+            "arms": tools.len(),
+            // A browser that updates itself mid-run is a different browser.
+            "browser_sha256": sha256(&options.browser),
+        }))
         .map_err(io_error)?;
 
     let records = read_records(&out.join("results.jsonl")).map_err(io_error)?;
@@ -864,6 +870,15 @@ fn gate_problems(loaded: &Loaded) -> Vec<String> {
         .flatten()
     {
         problems.push(reason.as_str().unwrap_or("unspecified").to_owned());
+    }
+    let (started_with, ended_with) = (
+        metadata["browser"]["sha256"].as_str(),
+        loaded.report.integrity.browser_sha256_at_end.as_deref(),
+    );
+    if loaded.report.integrity.complete && (started_with.is_none() || started_with != ended_with) {
+        problems.push(
+            "the browser executable was not shown to be the same at the end of the run".to_owned(),
+        );
     }
     let primary = metadata["arms"]
         .as_array()
@@ -1321,6 +1336,30 @@ mod tests {
             code(ExitCode::FAILURE)
         );
         fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_browser_that_changed_during_the_run_is_not_a_gate_result() {
+        const SAME: &str = "the browser executable was not shown to be the same";
+        let metadata = json!({
+            "schema": SCHEMA, "gate_eligible": true, "gate_ineligible_because": [],
+            "browser": {"sha256": "aaaa"}, "arms": [],
+        });
+        let problems_with = |tag: &str, complete: Value| {
+            let dir = write_run(tag, &[complete], Some(metadata.clone()));
+            let problems = gate_problems(&load(&dir.to_string_lossy()).expect("load"));
+            fs::remove_dir_all(dir).expect("cleanup");
+            problems
+        };
+        let unchanged = json!({"type": "complete", "browser_sha256": "aaaa"});
+        assert_eq!(
+            problems_with("same-browser", unchanged),
+            Vec::<String>::new()
+        );
+        // Updated while the run was going, or never hashed at the end.
+        let updated = json!({"type": "complete", "browser_sha256": "bbbb"});
+        assert!(problems_with("new-browser", updated)[0].starts_with(SAME));
+        assert!(problems_with("no-hash", json!({"type": "complete"}))[0].starts_with(SAME));
     }
 
     #[test]

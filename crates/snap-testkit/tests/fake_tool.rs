@@ -34,7 +34,15 @@ load() {
 }
 case "$op" in
   --version) echo "fake-tool 1.0" ;;
-  open|goto) load "$3"; echo "opened" ;;
+  open|goto)
+    load "$3"
+    case "$mode" in daemon_*)
+      if [ ! -f "$s/daemon.pid" ]; then
+        sh "$FAKE_STATE/daemon.sh" "$session" "$mode" "$TMPDIR" "$FAKE_STATE" >/dev/null 2>&1 </dev/null &
+        echo $! > "$s/daemon.pid"
+      fi ;;
+    esac
+    echo "opened" ;;
   snapshot)
     if [ "$mode" = "hang" ]; then sleep 30; fi
     if [ "$mode" = "slow" ]; then sleep 3; fi
@@ -96,9 +104,30 @@ case "$op" in
       *environment*) echo "<<${CARGO_MANIFEST_DIR:-unset}|$TMPDIR>>" ;;
       *) echo '<<0>>' ;;
     esac ;;
-  close) rm -rf "$s"; echo closed ;;
+  close) [ -f "$s/daemon.pid" ] && kill "$(cat "$s/daemon.pid")"; rm -rf "$s"; echo closed ;;
   *) echo "unknown op $op" >&2; exit 2 ;;
 esac
+"#;
+
+/// The stand-in's daemon, for the `daemon_*` modes. It starts at most one
+/// child and then blocks, with no child of its own, until it is signalled.
+///
+/// - `daemon_foreign`: the child is an ordinary program that names none of
+///   the arm's directories, as a vendor's updater started by a browser would.
+/// - `daemon_leak`: the child names the arm's temporary directory, as a
+///   browser using a profile there would.
+///
+/// Either child outlives the daemon.
+const DAEMON: &str = r#"#!/bin/sh
+session="$1"; mode="$2"; tmp="$3"; state="$4"
+case "$mode" in
+  daemon_foreign) sleep 45 & echo $! > "$state/$session.child" ;;
+  daemon_leak)
+    mkfifo "$tmp/$session.fifo"
+    sh -c 'read _ < "$0"' "$tmp/$session.fifo" & echo $! > "$state/$session.child" ;;
+esac
+mkfifo "$state/$session.ctl"
+read _ < "$state/$session.ctl"
 "#;
 
 struct FakeTool {
@@ -168,13 +197,15 @@ impl ToolAdapter for FakeTool {
         }
     }
 
-    // The stand-in has no daemon, so ownership is never established.
-    fn claimed_daemon(&self, _: &str, _: &ArmDirs, _: &Outcome) -> Option<u32> {
-        None
+    // Outside the `daemon_*` modes the stand-in has no daemon, so ownership
+    // is never established.
+    fn claimed_daemon(&self, session: &str, _: &ArmDirs, _: &Outcome) -> Option<u32> {
+        let pid = fs::read_to_string(self.state.join(session).join("daemon.pid")).ok()?;
+        pid.trim().parse().ok()
     }
 
-    fn is_daemon_command(&self, _: &str, _: &str) -> bool {
-        false
+    fn is_daemon_command(&self, session: &str, command: &str) -> bool {
+        command.contains("daemon.sh") && command.contains(session)
     }
 }
 
@@ -227,6 +258,7 @@ impl Fixture {
         let program = root.join("fake-tool");
         fs::write(&program, SCRIPT).expect("write script");
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("chmod");
+        fs::write(root.join("state").join("daemon.sh"), DAEMON).expect("write daemon");
         let sink = Arc::new(Mutex::new(Vec::new()));
         Self {
             tool: FakeTool {
@@ -260,6 +292,16 @@ impl Fixture {
     fn run(&self, scenario: Scenario, trials: usize, ceiling: Duration) -> Vec<Value> {
         scenario.run(&self.env(ceiling), trials).expect("scenario");
         self.records()
+    }
+
+    /// The children the stand-in daemons started, by process ID.
+    fn daemon_children(&self) -> Vec<u32> {
+        fs::read_dir(self.dirs.root.join("state"))
+            .expect("state")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "child"))
+            .filter_map(|entry| fs::read_to_string(entry.path()).ok()?.trim().parse().ok())
+            .collect()
     }
 
     fn records(&self) -> Vec<Value> {
@@ -453,6 +495,101 @@ fn a_session_whose_processes_cannot_be_attributed_is_never_reported_clean() {
         trial(&cold, "close_leaves_nothing")["verdict"],
         "inconclusive"
     );
+}
+
+/// Whether `pid` is a running process, by a signal that delivers nothing.
+fn running(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Ends a child the stand-in daemon started. The test owns the stand-in.
+fn end(pid: u32) {
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+#[test]
+fn a_session_with_a_verified_daemon_that_leaves_nothing_is_clean() {
+    let fixture = Fixture::new("daemon-clean", "daemon_clean");
+    let records = fixture.run(Scenario::Cold, 1, LONG);
+    let owned = records
+        .iter()
+        .find(|r| r["type"] == "owned")
+        .expect("owned record");
+    assert_eq!(owned["verified"], true, "{owned}");
+    let close = trial(&records, "close_leaves_nothing");
+    assert_eq!(close["verdict"], "pass", "{close}");
+    assert_eq!(close["observed"]["ownership_proven"], true);
+    assert_eq!(close["observed"]["survivors_after_close"], 0);
+    assert_eq!(close["observed"]["unattributed_descendants"], Value::Null);
+}
+
+#[test]
+fn a_descendant_that_is_not_provably_the_sessions_is_never_signalled() {
+    // The daemon starts a program that runs from elsewhere and names none of
+    // the arm's directories, then the session closes and that program lives
+    // on. It may be the user's. The harness must leave it running, must not
+    // call it the tool's leak, and must not call the close clean either.
+    let fixture = Fixture::new("daemon-foreign", "daemon_foreign");
+    let records = fixture.run(Scenario::Cold, 1, LONG);
+    let children = fixture.daemon_children();
+    let survived: Vec<bool> = children.iter().map(|pid| running(*pid)).collect();
+    children.iter().for_each(|pid| end(*pid));
+
+    assert_eq!(children.len(), 1);
+    assert_eq!(
+        survived,
+        [true],
+        "the harness signalled a process it does not own"
+    );
+    let close = trial(&records, "close_leaves_nothing");
+    assert_eq!(close["verdict"], "inconclusive", "{close}");
+    assert_eq!(close["critical"], json!([]));
+    assert_eq!(close["observed"]["survivors_after_close"], 0);
+    assert_eq!(close["observed"]["force_killed"], Value::Null);
+    let unattributed = close["observed"]["unattributed_descendants"]
+        .as_array()
+        .expect("unattributed commands");
+    assert_eq!(unattributed.len(), 1);
+    assert!(
+        unattributed[0]
+            .as_str()
+            .is_some_and(|c| c.contains("sleep 45"))
+    );
+    let report = Report::from_records(&Records {
+        records,
+        ..Records::default()
+    });
+    assert_eq!(report.integrity.unattributed, 1);
+    assert!(
+        report
+            .to_markdown()
+            .contains("not provably the session's own")
+    );
+}
+
+#[test]
+fn a_descendant_using_the_arms_directories_is_a_leak_and_is_removed() {
+    let fixture = Fixture::new("daemon-leak", "daemon_leak");
+    let records = fixture.run(Scenario::Cold, 1, LONG);
+    let children = fixture.daemon_children();
+    let survived: Vec<bool> = children.iter().map(|pid| running(*pid)).collect();
+    children.iter().for_each(|pid| end(*pid));
+
+    assert_eq!(survived, [false], "the leaked process was not removed");
+    let close = trial(&records, "close_leaves_nothing");
+    assert_eq!(close["verdict"], "fail", "{close}");
+    assert_eq!(close["critical"], json!(["leak"]));
+    assert_eq!(close["observed"]["survivors_after_close"], 1);
+    assert_eq!(close["observed"]["force_killed"], 1);
+    assert_eq!(close["observed"]["force_kill_confirmed"], true);
+    assert_eq!(close["observed"]["unattributed_descendants"], Value::Null);
 }
 
 #[test]

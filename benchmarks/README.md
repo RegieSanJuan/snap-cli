@@ -104,10 +104,10 @@ Record types in `results.jsonl`, schema `snap-bench/v2`:
 |---|---|---|
 | `command` | For every command run, including setup steps and warm-ups | `arm`, `scenario`, `session`, `trial_id`, `op`, `label` (set when the command is a latency sample), `wall_ms`, `eof_ms`, `exit`, `timed_out`, `stdio_held_open`, `stated_timeout_ms`, `hang_threshold_ms`, `hang`, `effect_ok`, `stdout_bytes`, `stderr_bytes`, and the start of the output |
 | `trial` | Once per trial of every case | `arm`, `scenario`, `case`, `trial`, `trial_id`, `session`, `verdict`, `critical`, `hang_kinds`, `reason`, `observed` |
-| `owned` | When a session opens | The daemon process the tool named, and whether it was verified |
+| `owned` | When a session opens | The daemon process the tool named, whether it was verified, and whether the session runs the shared browser |
 | `cleanup` | When an error path had to close a session | `closed`, `ownership_proven`, `survivors` |
 | `sweep` | Once per arm at the end | Leftover processes found and killed |
-| `complete` | When the run finishes | Present only if every scenario ran |
+| `complete` | When the run finishes | Present only if every scenario ran. Carries the browser's hash at the end. |
 
 The probes that describe the host, browser, and tool versions run under their own deadline and are recorded in `metadata.json`, not in `results.jsonl`.
 
@@ -118,7 +118,8 @@ A report states whether the records are intact. A corrupt line, a gap in the seq
 - **Private directories.** Each arm gets its own state, temporary, and working directory inside a scratch directory that is created new for the run, by default under `/tmp`, and readable only by its owner. Tools are pointed at them with their own settings: `PWTEST_DAEMON_SESSION_DIR` for Playwright CLI, and `AGENT_BROWSER_SOCKET_DIR` and `AGENT_BROWSER_CONFIG` for `agent-browser`.
 - **Cleared environment.** A tool sees a short `PATH`, your user name and home, and the private temporary directory. Nothing else is inherited, so a stray setting cannot change what an arm measures. Your own tool configuration is not read.
 - **Your home directory is kept.** On macOS a browser started with a different home cannot find the login keychain, and the system shows a "Keychain Not Found" dialog that blocks the browser. Both tools start the browser with a mock keychain, so no stored credential is read.
-- **Ownership is proven.** A daemon is treated as the run's own only when the tool itself named its process ID for that session, the process did not exist before the session, and its command line is the one that tool's daemon would have. Browser processes are owned when they were seen beneath that daemon or carry the run's scratch path. Each is tracked by process ID and start time.
+- **Ownership is proven.** A daemon is treated as the run's own only when the tool itself named its process ID for that session, the process did not exist before the session, and its command line is the one that tool's daemon would have. A process beneath that daemon is owned only when it runs from the shared browser's own files or its command line names one of the run's scratch directories. Each is tracked by process ID and start time, and what it is running is checked again on every look.
+- **Other programs a browser starts are left alone.** A branded browser can start programs installed elsewhere for the user, such as its vendor's updater. Those are not the run's to stop and not the tool's to answer for. They are never signalled. If one is still running 5 seconds after a session closes, its command line is recorded as `unattributed_descendants`, the report counts it, and that leak check is inconclusive.
 - **Scoped cleanup.** Before any signal, identities are checked against a fresh process listing. A process ID that now belongs to something else is left alone. Nothing is ever matched by tool name, so your own sessions of the same tools are not touched.
 - **Every command has a deadline.** A command still running at the ceiling, 65 seconds by default, is killed with its process group.
 - **Interrupted runs.** `cargo xtask bench-cleanup <run>` kills only processes that carry that run's scratch path or match a daemon identity the run recorded, then removes the scratch directory. Do not use a tool's own "close all" command for this. It would close your other sessions too.
@@ -135,11 +136,14 @@ Raw tool output is evidence and is stored unredacted. The run directory and ever
 - Between listing processes and signalling them there is a short window that a process-ID and start-time check cannot close completely.
 - A reader thread stays blocked for each command whose pipes a daemon keeps open. Its buffer is capped.
 - Process start and browser launch settings differ between tools by their own design and are recorded, not equalized.
+- Because the home directory is kept, a branded browser such as Edge or Chrome finds its vendor's updater and may start it, and the updater may replace the browser. The benchmark leaves the updater alone, hashes the browser again when the run completes, and refuses gate eligibility if the hash changed. Chrome for Testing has no updater, which is one reason gate runs use it.
 - The trap list is chosen by this project. See the fairness rules in the plan.
 
 ## Validation so far
 
 All runs to date are smoke-sized runs on one machine: macOS on Apple silicon with Microsoft Edge. They show that the instrument works and that behaviors exist. They are not gate evidence and support no rate.
+
+Two 30-sample repeat runs of the `start` and `warm` scenarios agreed within 6% on the median for 34 of 36 operations. Two `agent-browser` actions did not. Their latencies fall on steps about 12.5 ms apart, and the median moved from one step to the next between the runs, by 21% and 33%. A median over stepped values can move by a whole step however sound the timing is. Whether the 10% drift limit needs a rule for such operations is open, and has to be settled before the G0 runs.
 
 Gate G0 needs two `g0` runs on hosted Linux and macOS runners with pinned Chrome for Testing, each accepted by `bench-report --gate`, and a `bench-compare` pass between them.
 
