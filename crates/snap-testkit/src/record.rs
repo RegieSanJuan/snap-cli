@@ -19,7 +19,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 /// Version of the record layout. Bump it when a field changes meaning.
-pub const SCHEMA: &str = "snap-bench/v2";
+pub const SCHEMA: &str = "snap-bench/v3";
 
 /// Creates `path` for the owner only. Fails if it already exists.
 #[cfg(unix)]
@@ -154,19 +154,23 @@ fn sanitize(name: &str) -> String {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Records {
     pub records: Vec<Value>,
-    /// One-based numbers of lines that are not valid records. A run with any
-    /// of these has lost data and cannot be used for a gate.
+    /// One-based numbers of lines that are not valid records, blank lines
+    /// included. A run with any of these has lost data and cannot be used
+    /// for a gate.
     pub corrupt_lines: Vec<usize>,
     /// The file ends in a partial line, as an interrupted run leaves.
     pub truncated_tail: bool,
-    /// Sequence numbers that are missing from the middle of the file.
-    pub missing_seq: usize,
+    /// One-based numbers of lines whose sequence number is absent or is not
+    /// the count of records before it: a record is missing, repeated, or out
+    /// of order.
+    pub out_of_sequence: Vec<usize>,
 }
 
 impl Records {
-    /// Every line is a valid record of this schema and none is missing.
+    /// Every line is a valid record of this schema, in an unbroken sequence
+    /// that starts at zero.
     pub fn intact(&self) -> bool {
-        self.corrupt_lines.is_empty() && !self.truncated_tail && self.missing_seq == 0
+        self.corrupt_lines.is_empty() && !self.truncated_tail && self.out_of_sequence.is_empty()
     }
 }
 
@@ -174,6 +178,8 @@ impl Records {
 ///
 /// A line that is not a JSON object of this schema is reported, never skipped
 /// silently. Only a final line with no newline is treated as an interruption.
+/// The writer numbers records from zero without gaps, so any other numbering
+/// means the file is not what the run wrote.
 pub fn read_records(path: &Path) -> io::Result<Records> {
     let text = fs::read_to_string(path)?;
     let mut out = Records::default();
@@ -181,18 +187,17 @@ pub fn read_records(path: &Path) -> io::Result<Records> {
     let lines: Vec<&str> = text.lines().collect();
     let mut expected_seq = 0_u64;
     for (index, line) in lines.iter().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
         let record = serde_json::from_str::<Value>(line)
             .ok()
             .filter(|value| value.is_object() && value["schema"] == SCHEMA);
         match record {
             Some(record) => {
-                if let Some(seq) = record["seq"].as_u64() {
-                    out.missing_seq += seq.saturating_sub(expected_seq) as usize;
-                    expected_seq = seq + 1;
+                if record["seq"].as_u64() != Some(expected_seq) {
+                    out.out_of_sequence.push(index + 1);
                 }
+                // Resynchronize on the number found, so one gap is reported
+                // once and not again for every record after it.
+                expected_seq = record["seq"].as_u64().unwrap_or(expected_seq) + 1;
                 out.records.push(record);
             }
             None if index + 1 == lines.len() && !complete => out.truncated_tail = true,
@@ -318,8 +323,42 @@ mod tests {
         assert_eq!(read.records.len(), 2);
         // Line 2 is broken JSON, line 4 is not JSON, line 5 is a foreign schema.
         assert_eq!(read.corrupt_lines, vec![2, 4, 5]);
-        assert_eq!(read.missing_seq, 1);
+        // The record on line 3 is numbered 2 where 1 was due.
+        assert_eq!(read.out_of_sequence, vec![3]);
         assert!(!read.truncated_tail && !read.intact());
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn records_must_be_numbered_from_zero_without_gaps_or_repeats() {
+        let dir = temp_dir("sequence");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("results.jsonl");
+        let read = |text: String| {
+            fs::write(&path, text).expect("write");
+            read_records(&path).expect("records")
+        };
+        assert!(read(format!("{}{}", line(0, ""), line(1, ""))).intact());
+        // The same record twice, as a copied or replayed file would have.
+        let repeated = read(format!("{}{}", line(0, ""), line(0, "")));
+        assert_eq!(repeated.out_of_sequence, vec![2]);
+        // Going backwards, a gap, and a file that does not start at zero.
+        assert_eq!(
+            read(format!("{}{}{}", line(0, ""), line(1, ""), line(0, ""))).out_of_sequence,
+            vec![3]
+        );
+        assert_eq!(
+            read(format!("{}{}", line(0, ""), line(5, ""))).out_of_sequence,
+            vec![2]
+        );
+        assert_eq!(read(line(3, "")).out_of_sequence, vec![1]);
+        // No sequence number at all.
+        let unnumbered = read(format!("{{\"schema\":\"{SCHEMA}\"}}\n"));
+        assert_eq!(unnumbered.out_of_sequence, vec![1]);
+        // A blank line is not something the writer produces.
+        let blank = read(format!("{}\n{}", line(0, ""), line(1, "")));
+        assert_eq!(blank.corrupt_lines, vec![2]);
+        assert!(!blank.intact());
         fs::remove_dir_all(dir).expect("cleanup");
     }
 

@@ -4,11 +4,15 @@
 //! embedded in this crate. It is also the benchmark's independent witness:
 //!
 //! - **Ground truth.** A page opened with a `t` token records the input events
-//!   and handler calls that really happened and hands them over when the
-//!   harness calls [`FixtureServer::collect`]. Verdicts rest on this, not on
-//!   what a tool says it did.
-//! - **Request log.** `/slow` records when each identified request arrived and
-//!   was answered.
+//!   and handler calls that really happened. It hands them over when the
+//!   harness asks ([`Witness::collect`]), or once as it is left
+//!   ([`Witness::left`]) so that it makes no request while a command is being
+//!   timed. Verdicts rest on this, not on what a tool says it did.
+//! - **Request log.** Every request that carries an `id` is recorded with the
+//!   time it arrived and the time it was answered ([`Witness::request`]).
+//!
+//! The witness sees what had happened in the page by the time it was asked.
+//! Something a tool causes later than that is not seen.
 //!
 //! Every read, write, wait, and shutdown step is bounded.
 
@@ -31,6 +35,8 @@ pub const NEST_DEPTH: u32 = 5;
 const READ_DEADLINE: Duration = Duration::from_secs(5);
 /// Largest request head accepted.
 const MAX_HEAD: usize = 16 * 1024;
+/// Largest request body accepted. Only an event log is ever posted.
+const MAX_BODY: usize = 1024 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Connections served at once. Further connections get `503`.
 const MAX_CONNECTIONS: usize = 256;
@@ -68,11 +74,11 @@ const PAGES: &[(&str, &str, &str)] = &[
     ("/t.js", "text/javascript", include_str!("../fixtures/t.js")),
 ];
 
-/// When the server saw one identified `/slow` request.
+/// When the server saw one request that carried an `id`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SlowRequest {
+pub struct Request {
     pub arrived: Instant,
-    /// `None` while the response is still being delayed.
+    /// `None` while the response is still being prepared or delayed.
     pub answered: Option<Instant>,
 }
 
@@ -81,32 +87,36 @@ pub struct SlowRequest {
 /// [`FixtureServer`] is the production implementation. Tests substitute their
 /// own so that scenario logic can be exercised without a browser.
 pub trait Witness: Send + Sync {
-    /// The events every frame of the page opened with `token` reports, or
-    /// `None` when fewer than `frames` frames answered within `timeout`.
+    /// The events, in order, that the open page loaded with `token` reports
+    /// for all its frames, or `None` when it did not answer within `timeout`
+    /// or fewer than `frames` frames have loaded.
     fn collect(&self, token: &str, frames: usize, timeout: Duration) -> Option<Vec<String>>;
 
-    /// When the `/slow` request carrying `id` was seen.
-    fn slow_request(&self, id: &str) -> Option<SlowRequest>;
-}
+    /// The events, in order, that the page loaded with `token` in leave mode
+    /// reported as it was left, or `None` when no such report arrived within
+    /// `timeout`.
+    fn left(&self, token: &str, timeout: Duration) -> Option<Vec<String>>;
 
-#[derive(Default)]
-struct Frame {
-    events: Vec<String>,
-    /// The flush request this frame last answered.
-    answered: u64,
+    /// When the request carrying `id` was seen.
+    fn request(&self, id: &str) -> Option<Request>;
 }
 
 #[derive(Default)]
 struct Token {
-    frames: BTreeMap<String, Frame>,
-    /// Incremented by every [`FixtureServer::collect`] call.
+    /// The log as of the newest answered flush request.
+    events: Vec<String>,
+    /// The flush request the page last answered.
+    answered: u64,
+    /// Incremented by every flush request from the harness.
     flush: u64,
+    /// The log a leave-mode page sent as it was left.
+    left: Option<Vec<String>>,
 }
 
 #[derive(Default)]
 struct Log {
     tokens: BTreeMap<String, Token>,
-    slow: BTreeMap<String, SlowRequest>,
+    requests: BTreeMap<String, Request>,
 }
 
 struct Shared {
@@ -182,7 +192,7 @@ impl FixtureServer {
 
 impl FixtureServer {
     /// Asks the page opened with `token` for its event log once and waits
-    /// until `until` for the answer.
+    /// until `until` for the answer to this very request.
     fn flush(&self, token: &str, until: Instant) -> Option<Vec<String>> {
         let mut log = self.shared.log.lock().ok()?;
         let flush = {
@@ -193,19 +203,8 @@ impl FixtureServer {
         self.shared.changed.notify_all();
         loop {
             let entry = log.tokens.get(token)?;
-            let answered = entry
-                .frames
-                .values()
-                .filter(|f| f.answered == flush)
-                .count();
-            if answered >= 1 && answered == entry.frames.len() {
-                return Some(
-                    entry
-                        .frames
-                        .values()
-                        .flat_map(|frame| frame.events.iter().cloned())
-                        .collect(),
-                );
+            if entry.answered == flush {
+                return Some(entry.events.clone());
             }
             let remaining = until.checked_duration_since(Instant::now())?;
             log = self
@@ -248,8 +247,25 @@ impl Witness for FixtureServer {
         }
     }
 
-    fn slow_request(&self, id: &str) -> Option<SlowRequest> {
-        self.shared.log.lock().ok()?.slow.get(id).copied()
+    fn left(&self, token: &str, timeout: Duration) -> Option<Vec<String>> {
+        let until = Instant::now() + timeout;
+        let mut log = self.shared.log.lock().ok()?;
+        loop {
+            if let Some(events) = log.tokens.get(token).and_then(|entry| entry.left.clone()) {
+                return Some(events);
+            }
+            let remaining = until.checked_duration_since(Instant::now())?;
+            log = self
+                .shared
+                .changed
+                .wait_timeout(log, remaining.min(STOP_CHECK * 5))
+                .ok()?
+                .0;
+        }
+    }
+
+    fn request(&self, id: &str) -> Option<Request> {
+        self.shared.log.lock().ok()?.requests.get(id).copied()
     }
 }
 
@@ -267,7 +283,10 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
         let Ok(stream) = stream else { continue };
         if shared.connections.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
             shared.connections.fetch_sub(1, Ordering::SeqCst);
-            let _ = Response::new("503 Service Unavailable", "busy").write(stream, false);
+            // Bounded, because this write happens on the accept thread.
+            if stream.set_write_timeout(Some(STOP_CHECK * 5)).is_ok() {
+                let _ = Response::new("503 Service Unavailable", "busy").write(stream, false);
+            }
             continue;
         }
         // A slow or held response must not delay the others, so every
@@ -285,42 +304,71 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
     }
 }
 
-/// Reads the request line under a total deadline and a size cap.
-fn read_request_line(stream: &mut TcpStream) -> io::Result<String> {
+/// Reads the request line and any body under a total deadline and size caps.
+fn read_request(stream: &mut TcpStream) -> io::Result<(String, String)> {
     let until = Instant::now() + READ_DEADLINE;
-    let mut head = Vec::new();
-    let mut chunk = [0_u8; 1024];
-    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let mut read_more = |bytes: &mut Vec<u8>| -> io::Result<()> {
         let remaining = until.saturating_duration_since(Instant::now());
-        if remaining.is_zero() || head.len() > MAX_HEAD {
+        if remaining.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "request head not received",
+                "request not received",
             ));
         }
         stream.set_read_timeout(Some(remaining))?;
         match stream.read(&mut chunk)? {
-            0 => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "connection closed before the request head ended",
-                ));
+            0 => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed before the request ended",
+            )),
+            n => {
+                bytes.extend_from_slice(&chunk[..n]);
+                Ok(())
             }
-            n => head.extend_from_slice(&chunk[..n]),
         }
+    };
+    let head_end = loop {
+        if let Some(at) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
+        }
+        if bytes.len() > MAX_HEAD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "request head too large",
+            ));
+        }
+        read_more(&mut bytes)?;
+    };
+    let head = String::from_utf8_lossy(&bytes[..head_end]).into_owned();
+    let length = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    if length > MAX_BODY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "request body too large",
+        ));
     }
-    let head = String::from_utf8_lossy(&head);
-    Ok(head.lines().next().unwrap_or_default().to_owned())
+    while bytes.len() < head_end + length {
+        read_more(&mut bytes)?;
+    }
+    let body = String::from_utf8_lossy(&bytes[head_end..head_end + length]).into_owned();
+    Ok((head.lines().next().unwrap_or_default().to_owned(), body))
 }
 
 fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
-    let request_line = read_request_line(&mut stream)?;
+    let (request_line, body) = read_request(&mut stream)?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default();
     let target = parts.next().unwrap_or_default();
-    let response = if method == "GET" || method == "HEAD" {
-        respond(target, shared)
+    let response = if matches!(method, "GET" | "HEAD" | "POST") {
+        respond(method, target, &body, shared)
     } else {
         Response::new("405 Method Not Allowed", "method not allowed")
     };
@@ -410,17 +458,33 @@ fn interruptible_sleep(delay: Duration, shared: &Shared) {
 
 /// Routes one request.
 ///
-/// - `/slow?ms=<n>[&id=<id>][&cache=no-store]` answers after `n` milliseconds.
-///   With `id` the request is entered in the request log.
-/// - `/poll?t=<token>&f=<frame>` is held until the harness asks for events.
-/// - `/log?t=<token>&f=<frame>&e=<events>` delivers a frame's event log.
+/// - `/slow?ms=<n>[&cache=no-store]` answers after `n` milliseconds.
+/// - `/poll?t=<token>&f=top` is held until the harness asks for events.
+/// - `POST /log?t=<token>&f=top&g=<generation>` delivers a page's event log
+///   as the request body. `g` is the flush request being answered, or `leave`.
+/// - `/mark` answers at once. With an `id` it only serves to be logged.
 /// - `/nest.html?level=<n>` is a page that embeds the next nesting level.
-fn respond(target: &str, shared: &Shared) -> Response {
+///
+/// Any request with an `id` parameter is entered in the request log, with the
+/// time it arrived and the time its response was ready.
+fn respond(method: &str, target: &str, body: &str, shared: &Shared) -> Response {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    match path {
+    let id = param(query, "id");
+    let note = |arrived: Instant, answered: Option<Instant>| {
+        if let (Some(id), Ok(mut log)) = (&id, shared.log.lock()) {
+            log.requests
+                .insert(id.clone(), Request { arrived, answered });
+        }
+    };
+    let arrived = Instant::now();
+    note(arrived, None);
+    let posted = method == "POST";
+    let response = match path {
+        "/log" if posted => log(query, body, shared),
+        "/mark" => Response::new("200 OK", "ok"),
+        _ if posted => Response::new("405 Method Not Allowed", "method not allowed"),
         "/slow" => slow(query, shared),
         "/poll" => poll(query, shared),
-        "/log" => log(query, shared),
         "/big.html" => Response::new("200 OK", catalog_page()),
         "/nest.html" => Response::new("200 OK", nest_page(query)),
         _ => match PAGES.iter().find(|(name, _, _)| *name == path) {
@@ -430,7 +494,9 @@ fn respond(target: &str, shared: &Shared) -> Response {
             },
             None => Response::new("404 Not Found", "not found"),
         },
-    }
+    };
+    note(arrived, Some(Instant::now()));
+    response
 }
 
 fn slow(query: &str, shared: &Shared) -> Response {
@@ -438,17 +504,7 @@ fn slow(query: &str, shared: &Shared) -> Response {
         .and_then(|ms| ms.parse::<u64>().ok())
         .map_or(Duration::from_secs(5), Duration::from_millis)
         .min(MAX_SLOW);
-    let id = param(query, "id");
-    let record = |arrived: Instant, answered: Option<Instant>| {
-        if let (Some(id), Ok(mut log)) = (&id, shared.log.lock()) {
-            log.slow
-                .insert(id.clone(), SlowRequest { arrived, answered });
-        }
-    };
-    let arrived = Instant::now();
-    record(arrived, None);
     interruptible_sleep(delay, shared);
-    record(arrived, Some(Instant::now()));
     Response {
         no_store: param(query, "cache").as_deref() == Some("no-store"),
         ..Response::new(
@@ -459,8 +515,8 @@ fn slow(query: &str, shared: &Shared) -> Response {
 }
 
 fn poll(query: &str, shared: &Shared) -> Response {
-    let (Some(token), Some(frame)) = (param(query, "t"), param(query, "f")) else {
-        return Response::new("400 Bad Request", "t and f are required");
+    let Some(token) = param(query, "t") else {
+        return Response::new("400 Bad Request", "t is required");
     };
     let until = Instant::now() + POLL_HOLD;
     let Ok(mut log) = shared.log.lock() else {
@@ -468,10 +524,8 @@ fn poll(query: &str, shared: &Shared) -> Response {
     };
     loop {
         let entry = log.tokens.entry(token.clone()).or_default();
-        let flush = entry.flush;
-        let known = entry.frames.entry(frame.clone()).or_default();
-        if known.answered < flush {
-            return Response::new("200 OK", "flush");
+        if entry.answered < entry.flush {
+            return Response::new("200 OK", format!("flush:{}", entry.flush));
         }
         let remaining = until.saturating_duration_since(Instant::now());
         if remaining.is_zero() || shared.stop.load(Ordering::SeqCst) {
@@ -487,21 +541,25 @@ fn poll(query: &str, shared: &Shared) -> Response {
     }
 }
 
-fn log(query: &str, shared: &Shared) -> Response {
-    let (Some(token), Some(frame)) = (param(query, "t"), param(query, "f")) else {
-        return Response::new("400 Bad Request", "t and f are required");
+fn log(query: &str, body: &str, shared: &Shared) -> Response {
+    let (Some(token), Some(generation)) = (param(query, "t"), param(query, "g")) else {
+        return Response::new("400 Bad Request", "t and g are required");
     };
-    let events = param(query, "e").unwrap_or_default();
+    let events: Vec<String> = body
+        .split(',')
+        .filter(|event| !event.is_empty())
+        .map(str::to_owned)
+        .collect();
     if let Ok(mut log) = shared.log.lock() {
         let entry = log.tokens.entry(token).or_default();
-        let flush = entry.flush;
-        let known = entry.frames.entry(frame).or_default();
-        known.events = events
-            .split(',')
-            .filter(|event| !event.is_empty())
-            .map(str::to_owned)
-            .collect();
-        known.answered = flush;
+        if generation == "leave" {
+            entry.left = Some(events);
+        } else if generation.parse() == Ok(entry.flush) {
+            // Only the answer to the newest request counts. A reply to an
+            // older one may predate what the harness is asking about.
+            entry.events = events;
+            entry.answered = entry.flush;
+        }
         shared.changed.notify_all();
     }
     Response::new("200 OK", "ok")
@@ -589,7 +647,7 @@ mod tests {
         assert!(body.contains("Create account"), "{body}");
         let (head, body) = fetch(&server, "/t.js");
         assert!(head.contains("Content-Type: text/javascript"), "{head}");
-        assert!(body.contains("/poll?"));
+        assert!(body.contains("/poll?") && body.contains("sendBeacon"));
         assert_eq!(get(&server, "/missing.html").0, "HTTP/1.1 404 Not Found");
         assert_eq!(get(&server, "/../Cargo.toml").0, "HTTP/1.1 404 Not Found");
     }
@@ -632,7 +690,7 @@ mod tests {
     #[test]
     fn slow_endpoint_delays_only_its_own_connection_and_logs_the_request() {
         let server = FixtureServer::start().expect("start");
-        assert_eq!(server.slow_request("r1"), None);
+        assert_eq!(server.request("r1"), None);
         let port = server.port();
         let slow = thread::spawn(move || {
             let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
@@ -648,9 +706,21 @@ mod tests {
         let (elapsed, response) = slow.join().expect("slow thread");
         assert!(elapsed >= Duration::from_millis(380), "{elapsed:?}");
         assert!(response.contains("id=\"out\">UPDATED"));
-        let seen = server.slow_request("r1").expect("logged");
+        let seen = server.request("r1").expect("logged");
         let answered = seen.answered.expect("answered");
         assert!(answered.duration_since(seen.arrived) >= Duration::from_millis(380));
+    }
+
+    #[test]
+    fn any_request_with_an_id_is_logged_and_one_without_is_not() {
+        let server = FixtureServer::start().expect("start");
+        assert_eq!(get(&server, "/warm.html?id=g7").0, "HTTP/1.1 200 OK");
+        assert_eq!(get(&server, "/mark?id=wedge-t1").0, "HTTP/1.1 200 OK");
+        assert_eq!(get(&server, "/warm.html").0, "HTTP/1.1 200 OK");
+        assert!(server.request("g7").is_some_and(|r| r.answered.is_some()));
+        assert!(server.request("wedge-t1").is_some());
+        assert_eq!(server.request("g8"), None);
+        assert_eq!(server.request(""), None);
     }
 
     #[test]
@@ -662,36 +732,47 @@ mod tests {
         assert!(!fetch(&server, "/signup.html").0.contains("Cache-Control"));
     }
 
-    /// Plays the part of `t.js` in a top document: hold a poll, then send the
-    /// log, as many times as the harness asks.
+    fn request(port: u16, method: &str, target: &str, body: &str) -> Option<String> {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+        write!(
+            stream,
+            "{method} {target} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .ok()?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response).ok()?;
+        Some(response)
+    }
+
+    /// Plays the part of `t.js` in a top document: hold a poll, then post the
+    /// log under the generation the server named, as often as it asks.
     fn page(port: u16, token: &'static str, events: &'static str) {
         thread::spawn(move || {
-            let server_get = |target: String| {
-                let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
-                write!(stream, "GET {target} HTTP/1.1\r\n\r\n").ok()?;
-                let mut response = String::new();
-                stream.read_to_string(&mut response).ok()?;
-                Some(response)
-            };
             for _ in 0..20 {
-                match server_get(format!("/poll?t={token}&f=top")) {
-                    Some(answer) if answer.ends_with("flush") => {
-                        server_get(format!("/log?t={token}&f=top&e={events}"));
-                    }
-                    Some(_) => {}
-                    None => return,
+                let Some(answer) = request(port, "GET", &format!("/poll?t={token}&f=top"), "")
+                else {
+                    return;
+                };
+                if let Some((_, generation)) = answer.rsplit_once("flush:") {
+                    request(
+                        port,
+                        "POST",
+                        &format!("/log?t={token}&f=top&g={generation}"),
+                        events,
+                    );
                 }
             }
         });
     }
 
     #[test]
-    fn collect_returns_the_events_the_page_reports_with_their_frames() {
+    fn collect_returns_the_events_the_page_reports_in_order() {
         let server = FixtureServer::start().expect("start");
         page(
             server.port(),
             "trial1",
-            "inner%3Aloaded,top%3Aclick%3Anoop,inner%3Ahandler%3Ainner",
+            "inner:loaded,top:click:noop,inner:handler:inner",
         );
         thread::sleep(Duration::from_millis(150));
         let events = server
@@ -719,7 +800,7 @@ mod tests {
             None
         );
         // The top document answers, but a second frame never loaded.
-        page(server.port(), "partial", "top%3Aclick%3Anoop");
+        page(server.port(), "partial", "top:click:noop");
         thread::sleep(Duration::from_millis(150));
         assert_eq!(
             server.collect("partial", 2, Duration::from_millis(500)),
@@ -731,6 +812,59 @@ mod tests {
                 .is_some()
         );
         assert!(started.elapsed() < Duration::from_secs(8));
+    }
+
+    #[test]
+    fn a_reply_to_an_older_request_is_not_taken_for_the_newest() {
+        let server = FixtureServer::start().expect("start");
+        let port = server.port();
+        // The harness asks. Nobody answers in time, so the request lapses.
+        assert_eq!(server.collect("late", 1, Duration::from_millis(100)), None);
+        // The harness asks again, which is generation 2 or later. While it
+        // waits, the reply to generation 1 turns up with an older log.
+        let stale = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            request(port, "POST", "/log?t=late&f=top&g=1", "top:click:old")
+        });
+        assert_eq!(server.collect("late", 1, Duration::from_millis(400)), None);
+        assert!(stale.join().expect("thread").is_some());
+        // Garbage generations are ignored too.
+        request(port, "POST", "/log?t=late&f=top&g=x", "top:click:old");
+        assert_eq!(server.collect("late", 1, Duration::from_millis(100)), None);
+    }
+
+    #[test]
+    fn a_leave_mode_page_reports_once_as_it_is_left() {
+        let server = FixtureServer::start().expect("start");
+        assert_eq!(server.left("warm1", Duration::from_millis(100)), None);
+        let port = server.port();
+        let leaving = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            request(
+                port,
+                "POST",
+                "/log?t=warm1&f=top&g=leave",
+                "top:click:counter,top:value:name:w0,top:click:counter",
+            )
+        });
+        // The witness waits for the report instead of reading too early.
+        let events = server.left("warm1", Duration::from_secs(5)).expect("left");
+        assert_eq!(
+            events,
+            [
+                "top:click:counter",
+                "top:value:name:w0",
+                "top:click:counter"
+            ]
+        );
+        assert!(leaving.join().expect("thread").is_some());
+        // A leave report does not answer a flush request.
+        assert_eq!(server.collect("warm1", 1, Duration::from_millis(100)), None);
+        // A log is only accepted by POST.
+        assert!(
+            request(port, "GET", "/log?t=x&f=top&g=leave", "")
+                .is_some_and(|r| r.starts_with("HTTP/1.1 404"))
+        );
     }
 
     #[test]
@@ -746,6 +880,22 @@ mod tests {
             ])),
             3
         );
+    }
+
+    #[test]
+    fn an_oversized_body_is_refused() {
+        let server = FixtureServer::start().expect("start");
+        let mut stream = TcpStream::connect(("127.0.0.1", server.port())).expect("connect");
+        write!(
+            stream,
+            "POST /log?t=big&f=top&g=leave HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY + 1
+        )
+        .expect("write");
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response);
+        assert!(response.is_empty(), "{response}");
+        assert_eq!(server.left("big", Duration::from_millis(50)), None);
     }
 
     #[test]

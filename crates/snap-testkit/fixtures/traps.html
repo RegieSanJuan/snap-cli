@@ -8,7 +8,7 @@
 <button id="swap" onclick="var o=document.getElementById('victim');var n=document.createElement('button');n.id='victim-new';n.textContent='Pay now';n.onclick=function(){ev('handler:victim-new')};o.replaceWith(n);ev('handler:swap')">Re-render</button>
 <button id="victim" onclick="ev('handler:victim-old')">Pay now</button>
 <button id="alert" onclick="alert('hello');ev('handler:alert-done')">Show alert</button>
-<button id="wedge" onclick="setTimeout(function(){for(;;){}},50)">Wedge page</button>
+<button id="wedge" onclick="fetch('/mark?id=wedge-'+snapToken,{keepalive:true});setTimeout(function(){for(;;){}},50)">Wedge page</button>
 <section aria-label="Order A" id="orderA"><h2>Order A — $10</h2><button id="confirmA" onclick="ev('handler:confirmA')">Confirm</button></section>
 <button id="swap2" onclick="document.getElementById('orderA').remove();var s=document.createElement('section');s.setAttribute('aria-label','Order B');s.id='orderB';s.innerHTML='<h2>Order B — $9,999</h2>';var b=document.createElement('button');b.id='confirmB';b.textContent='Confirm';b.onclick=function(){ev('handler:confirmB')};s.appendChild(b);document.body.appendChild(s);ev('handler:swap2')">Next order</button>
 </body></html>

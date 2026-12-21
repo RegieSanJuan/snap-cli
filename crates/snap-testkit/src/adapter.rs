@@ -325,6 +325,11 @@ impl ToolAdapter for PlaywrightCli {
                 "PWTEST_DAEMON_SESSION_DIR".to_owned(),
                 dirs.state.join("playwright").to_string_lossy().into_owned(),
             ),
+            // Once a day the CLI asks npm for its newest version before an
+            // `open`, over the network, and keeps the answer in the user's
+            // cache directory. This is the CLI's own switch for that check,
+            // the one it also applies under `CI`.
+            ("NO_UPDATE_NOTIFIER".to_owned(), "1".to_owned()),
         ];
         if self.settle == Settle::Zero {
             env.push(("PLAYWRIGHT_MCP_TIMEOUT_SETTLE".to_owned(), "0".to_owned()));
@@ -566,7 +571,11 @@ mod tests {
   - button "Create account" [ref=e4]"#;
 
     fn outcome(stdout: &str) -> Outcome {
+        let started = std::time::Instant::now();
         Outcome {
+            started,
+            ended: started,
+            read_failed: false,
             wall: Duration::ZERO,
             eof: Some(Duration::ZERO),
             exit: Some(0),

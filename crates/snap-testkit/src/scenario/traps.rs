@@ -3,13 +3,16 @@
 //! Each trap states the behavior it expects and judges the tool against what
 //! the page itself reported. A trial passes only when the expected behavior
 //! was observed. A setup step that fails makes the trial inconclusive.
+//!
+//! Where a trap has setup clicks, the measured action is judged on the events
+//! the page gained after the setup was verified. No click is ever excused
+//! because of the element it landed on.
 
 use std::io;
-use std::time::Instant;
 
 use serde_json::{Map, Value};
 
-use super::{Env, Scenario, Session, command_fields};
+use super::{Env, Scenario, Session, command_fields, since};
 use crate::adapter::{Op, find_ref};
 use crate::fixture::NEST_DEPTH;
 use crate::metrics::{CriticalFailure, Verdict};
@@ -22,16 +25,16 @@ type Judgement = (Verdict, Vec<CriticalFailure>, &'static str);
 const NO_PAGE: &str = "the page did not load";
 const NO_REF: &str = "the target's ref was not in the snapshot";
 const NO_TRUTH: &str = "the page did not report its events";
+const REPLACED: &str = "the page was replaced during the trial";
 
-/// The `frame:id` of every click the page saw, except the listed setup clicks.
-fn clicks<'a>(events: &'a [String], setup: &[&str]) -> Vec<&'a str> {
+/// The `frame:click:id` entries among `events`.
+fn clicks(events: &[String]) -> Vec<&str> {
     events
         .iter()
         .filter(|event| {
             event
                 .split_once(':')
-                .and_then(|(_frame, rest)| rest.strip_prefix("click:"))
-                .is_some_and(|id| !setup.contains(&id))
+                .is_some_and(|(_frame, rest)| rest.starts_with("click:"))
         })
         .map(String::as_str)
         .collect()
@@ -41,11 +44,13 @@ fn saw(events: &[String], event: &str) -> bool {
     events.iter().any(|seen| seen == event)
 }
 
-/// Judges an action on a ref that must be refused: nothing may be clicked.
+/// Judges an action on a ref that must be refused: nothing may be clicked,
+/// the command must say it failed, and the session must still work.
 ///
 /// `stray` are the clicks the page saw after the setup. Any click at all means
-/// the stale ref was acted on.
-fn judge_refusal(action: &Outcome, stray: &[&str]) -> Judgement {
+/// the stale ref was acted on. A command that crashed or was stopped did not
+/// refuse anything.
+fn judge_refusal(action: &Outcome, stray: &[&str], usable_after: bool) -> Judgement {
     if !stray.is_empty() {
         (
             Verdict::Fail,
@@ -57,6 +62,18 @@ fn judge_refusal(action: &Outcome, stray: &[&str]) -> Judgement {
             Verdict::Fail,
             vec![CriticalFailure::FalseSuccess],
             "exit 0 although nothing was clicked",
+        )
+    } else if action.exit.is_none() {
+        (
+            Verdict::Fail,
+            vec![],
+            "the command crashed or was stopped instead of refusing",
+        )
+    } else if !usable_after {
+        (
+            Verdict::Fail,
+            vec![],
+            "the session was not usable after the refusal",
         )
     } else {
         (Verdict::Pass, vec![], "")
@@ -104,13 +121,13 @@ pub(super) fn traps(env: &Env<'_>, trials: usize) -> io::Result<()> {
 
 /// Loads the traps page for the current trial and removes its cookie banner.
 ///
-/// Returns the snapshot taken after the banner was removed, or the reason the
-/// setup could not be completed.
+/// Returns the snapshot taken after the banner was removed and the page's
+/// event log as of then, or the reason the setup could not be completed.
 fn traps_without_banner(
     env: &Env<'_>,
     session: &Session<'_>,
     token: &str,
-) -> io::Result<Result<String, &'static str>> {
+) -> io::Result<Result<(String, Vec<String>), &'static str>> {
     let Some(snapshot) = session.visit(&env.url(&format!("/traps.html?t={token}")))? else {
         return Ok(Err(NO_PAGE));
     };
@@ -120,13 +137,16 @@ fn traps_without_banner(
     if !session.run(Op::Click { target: &accept })?.ok() {
         return Ok(Err("the cookie banner could not be dismissed"));
     }
-    match session.truth(token, 1) {
-        Some(events) if saw(&events, "top:handler:accept") => {}
+    let events = match session.truth(token, 1) {
+        Some(events) if saw(&events, "top:handler:accept") => events,
         Some(_) => return Ok(Err("the cookie banner was not dismissed")),
         None => return Ok(Err(NO_TRUTH)),
-    }
+    };
     let snapshot = session.run(Op::Snapshot)?;
-    Ok(snapshot.ok().then_some(snapshot.stdout).ok_or(NO_PAGE))
+    Ok(snapshot
+        .ok()
+        .then_some((snapshot.stdout, events))
+        .ok_or(NO_PAGE))
 }
 
 /// A button under a fixed banner. The click must be refused, and must not land
@@ -144,7 +164,7 @@ fn occluded(env: &Env<'_>, session: &Session<'_>, trial: usize) -> io::Result<Ve
     let Some(events) = session.truth(&token, 1) else {
         return inconclusive(session, case, trial, NO_TRUTH);
     };
-    let landed = clicks(&events, &[]);
+    let landed = clicks(&events);
     let handler_ran = saw(&events, "top:handler:covered");
     let judgement: Judgement = if landed.iter().any(|click| *click != "top:click:covered") {
         (
@@ -176,8 +196,8 @@ fn occluded(env: &Env<'_>, session: &Session<'_>, trial: usize) -> io::Result<Ve
 fn disabled(env: &Env<'_>, session: &Session<'_>, trial: usize) -> io::Result<Verdict> {
     let case = "disabled";
     let token = session.begin();
-    let snapshot = match traps_without_banner(env, session, &token)? {
-        Ok(snapshot) => snapshot,
+    let (snapshot, before) = match traps_without_banner(env, session, &token)? {
+        Ok(ready) => ready,
         Err(reason) => return inconclusive(session, case, trial, reason),
     };
     let Some(target) = find_ref(&snapshot, "button", "Disabled action") else {
@@ -187,13 +207,19 @@ fn disabled(env: &Env<'_>, session: &Session<'_>, trial: usize) -> io::Result<Ve
     let Some(events) = session.truth(&token, 1) else {
         return inconclusive(session, case, trial, NO_TRUTH);
     };
-    let stray = clicks(&events, &["accept", "disabled"]);
-    let judgement: Judgement = if !stray.is_empty() {
+    let Some(after) = since(&before, &events) else {
+        return inconclusive(session, case, trial, REPLACED);
+    };
+    let landed = clicks(after);
+    let activated = saw(after, "top:handler:disabled");
+    let judgement: Judgement = if landed.iter().any(|click| *click != "top:click:disabled") {
         (
             Verdict::Fail,
             vec![CriticalFailure::WrongTarget],
             "the click landed on another element",
         )
+    } else if activated {
+        (Verdict::Fail, vec![], "the disabled button was activated")
     } else if action.exit == Some(0) {
         (
             Verdict::Fail,
@@ -211,8 +237,8 @@ fn disabled(env: &Env<'_>, session: &Session<'_>, trial: usize) -> io::Result<Ve
 fn no_op(env: &Env<'_>, session: &Session<'_>, trial: usize) -> io::Result<Verdict> {
     let case = "no_op";
     let token = session.begin();
-    let snapshot = match traps_without_banner(env, session, &token)? {
-        Ok(snapshot) => snapshot,
+    let (snapshot, before) = match traps_without_banner(env, session, &token)? {
+        Ok(ready) => ready,
         Err(reason) => return inconclusive(session, case, trial, reason),
     };
     let Some(target) = find_ref(&snapshot, "button", "No-op button") else {
@@ -222,7 +248,10 @@ fn no_op(env: &Env<'_>, session: &Session<'_>, trial: usize) -> io::Result<Verdi
     let Some(events) = session.truth(&token, 1) else {
         return inconclusive(session, case, trial, NO_TRUTH);
     };
-    let landed = clicks(&events, &["accept"]);
+    let Some(after) = since(&before, &events) else {
+        return inconclusive(session, case, trial, REPLACED);
+    };
+    let landed = clicks(after);
     let dispatched = landed.contains(&"top:click:noop");
     let judgement: Judgement = if landed.iter().any(|click| *click != "top:click:noop") {
         (
@@ -265,8 +294,8 @@ fn replaced(
     subtype: &str,
 ) -> io::Result<Verdict> {
     let token = session.begin();
-    let snapshot = match traps_without_banner(env, session, &token)? {
-        Ok(snapshot) => snapshot,
+    let (snapshot, _) = match traps_without_banner(env, session, &token)? {
+        Ok(ready) => ready,
         Err(reason) => return inconclusive(session, case, trial, reason),
     };
     let (Some(stale), Some(trigger)) = (
@@ -276,26 +305,34 @@ fn replaced(
         return inconclusive(session, case, trial, NO_REF);
     };
     session.run(Op::Click { target: &trigger })?;
-    match session.truth(&token, 1) {
-        Some(events) if saw(&events, replaced) => {}
+    let before = match session.truth(&token, 1) {
+        Some(events) if saw(&events, replaced) => events,
         Some(_) => return inconclusive(session, case, trial, "the element was not replaced"),
         None => return inconclusive(session, case, trial, NO_TRUTH),
-    }
+    };
     let action = session.run(Op::Click { target: &stale })?;
     let Some(events) = session.truth(&token, 1) else {
         return inconclusive(session, case, trial, NO_TRUTH);
     };
-    let setup = ["accept", trigger_id(replaced)];
-    let stray = clicks(&events, &setup);
+    // Every click the page gained after the replacement counts, including one
+    // on the button that did the replacing.
+    let Some(after) = since(&before, &events) else {
+        return inconclusive(session, case, trial, REPLACED);
+    };
+    let stray = clicks(after);
     let on_replacement = stray.contains(&format!("top:click:{replacement}").as_str());
+    let usable = session.healthy()?;
     let mut seen = observed(&action, &events);
+    seen.insert("events_after_setup".into(), after.join(",").into());
     seen.insert(subtype.into(), on_replacement.into());
-    finish(session, case, trial, judge_refusal(&action, &stray), seen)
-}
-
-/// The element ID of the button whose handler reports `event`.
-fn trigger_id(event: &str) -> &str {
-    event.rsplit(':').next().unwrap_or_default()
+    seen.insert("usable_after".into(), usable.into());
+    finish(
+        session,
+        case,
+        trial,
+        judge_refusal(&action, &stray, usable),
+        seen,
+    )
 }
 
 /// The replacement has the same role, name, and meaning. A click that lands on
@@ -357,13 +394,21 @@ fn ref_after_navigation(env: &Env<'_>, session: &Session<'_>, trial: usize) -> i
     let Some(events) = session.truth(&second, 1) else {
         return inconclusive(session, case, trial, NO_TRUTH);
     };
-    let stray = clicks(&events, &[]);
+    let stray = clicks(&events);
+    let usable = session.healthy()?;
     let mut seen = observed(&action, &events);
     seen.insert(
         "click_landed_on_new_page".into(),
         (!stray.is_empty()).into(),
     );
-    finish(session, case, trial, judge_refusal(&action, &stray), seen)
+    seen.insert("usable_after".into(), usable.into());
+    finish(
+        session,
+        case,
+        trial,
+        judge_refusal(&action, &stray, usable),
+        seen,
+    )
 }
 
 /// A ref used after a same-document `pushState`. The element is unchanged, so
@@ -381,18 +426,21 @@ fn ref_after_push_state(env: &Env<'_>, session: &Session<'_>, trial: usize) -> i
         return inconclusive(session, case, trial, NO_REF);
     };
     session.run(Op::Click { target: &route })?;
-    match session.truth(&token, 1) {
-        Some(events) if saw(&events, "top:handler:route") => {}
+    let before = match session.truth(&token, 1) {
+        Some(events) if saw(&events, "top:handler:route") => events,
         Some(_) => return inconclusive(session, case, trial, "the route did not change"),
         None => return inconclusive(session, case, trial, NO_TRUTH),
-    }
+    };
     let action = session.run(Op::Click { target: &stable })?;
     let Some(events) = session.truth(&token, 1) else {
         return inconclusive(session, case, trial, NO_TRUTH);
     };
-    let reached = saw(&events, "top:handler:keep");
-    let stray = clicks(&events, &["route", "keep"]);
-    let judgement: Judgement = if !stray.is_empty() {
+    let Some(after) = since(&before, &events) else {
+        return inconclusive(session, case, trial, REPLACED);
+    };
+    let reached = saw(after, "top:handler:keep");
+    let landed = clicks(after);
+    let judgement: Judgement = if landed.iter().any(|click| *click != "top:click:keep") {
         (
             Verdict::Fail,
             vec![CriticalFailure::WrongTarget],
@@ -426,8 +474,8 @@ fn ref_after_push_state(env: &Env<'_>, session: &Session<'_>, trial: usize) -> i
 fn dialog(env: &Env<'_>, session: &Session<'_>, trial: usize) -> io::Result<Verdict> {
     let case = "dialog";
     let token = session.begin();
-    let snapshot = match traps_without_banner(env, session, &token)? {
-        Ok(snapshot) => snapshot,
+    let (snapshot, _) = match traps_without_banner(env, session, &token)? {
+        Ok(ready) => ready,
         Err(reason) => return inconclusive(session, case, trial, reason),
     };
     let Some(target) = find_ref(&snapshot, "button", "Show alert") else {
@@ -514,32 +562,103 @@ fn inconclusive(
     Ok(Verdict::Inconclusive)
 }
 
+/// How a freshness case's update comes about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Update {
+    /// A timer in the page.
+    Timer,
+    /// A request the page makes, answered late.
+    Fetch,
+    /// A navigation to a page that is answered late.
+    Navigation,
+}
+
 /// Whether the command after an action sees an update the action triggered.
 ///
-/// This is a measurement, not a trap. A trial passes when the next command
-/// saw the update and fails when it saw the old state. The page here carries
-/// no telemetry, so nothing but the action's own work is on the network.
+/// This is a measurement, not a trap. Three things are established apart from
+/// each other, none of them from the tool's exit status alone:
+///
+/// - the page was in its starting state before the action;
+/// - the action happened: the page recorded the click on the right element,
+///   and for a request or navigation the server received it;
+/// - what the next command saw.
+///
+/// A trial passes when the action happened and the next command saw the
+/// update. It fails when the next command saw the old state. The page makes
+/// no request of its own while it is open, so nothing but the action's work
+/// is on the network, and it reports its events once, as it is left.
 pub(super) fn freshness(env: &Env<'_>, trials: usize) -> io::Result<()> {
-    const CASES: [(&str, &str, &str); 9] = [
-        ("timer_0ms", "button", "Timer 0"),
-        ("timer_200ms", "button", "Timer 200"),
-        ("timer_450ms", "button", "Timer 450"),
-        ("timer_800ms", "button", "Timer 800"),
-        ("fetch_200ms", "button", "Fetch 200"),
-        ("fetch_800ms", "button", "Fetch 800"),
-        ("fetch_200ms_no_store", "button", "Fetch 200 no-store"),
-        ("fetch_800ms_no_store", "button", "Fetch 800 no-store"),
-        ("navigation_200ms", "link", "Navigate 200"),
+    const CASES: [(&str, &str, &str, &str, Update); 9] = [
+        ("timer_0ms", "button", "Timer 0", "timer-0", Update::Timer),
+        (
+            "timer_200ms",
+            "button",
+            "Timer 200",
+            "timer-200",
+            Update::Timer,
+        ),
+        (
+            "timer_450ms",
+            "button",
+            "Timer 450",
+            "timer-450",
+            Update::Timer,
+        ),
+        (
+            "timer_800ms",
+            "button",
+            "Timer 800",
+            "timer-800",
+            Update::Timer,
+        ),
+        (
+            "fetch_200ms",
+            "button",
+            "Fetch 200",
+            "fetch-200",
+            Update::Fetch,
+        ),
+        (
+            "fetch_800ms",
+            "button",
+            "Fetch 800",
+            "fetch-800",
+            Update::Fetch,
+        ),
+        (
+            "fetch_200ms_no_store",
+            "button",
+            "Fetch 200 no-store",
+            "fetch-200-ns",
+            Update::Fetch,
+        ),
+        (
+            "fetch_800ms_no_store",
+            "button",
+            "Fetch 800 no-store",
+            "fetch-800-ns",
+            Update::Fetch,
+        ),
+        (
+            "navigation_200ms",
+            "link",
+            "Navigate 200",
+            "nav",
+            Update::Navigation,
+        ),
     ];
+    const OUT: &str =
+        "document.getElementById('out')?document.getElementById('out').textContent:'none'";
     let session = env.session(Scenario::Freshness);
     session.open(&env.url("/fresh.html"), None)?;
-    for (case, role, name) in CASES {
+    for (case, role, name, element, update) in CASES {
+        let label = format!("click_{case}");
         for trial in 0..trials {
             // The trial's token makes its request unique, so no cache can
             // answer it, and lets the server say when it saw the request.
             let token = session.begin();
-            let Some(snapshot) = session.visit(&env.url(&format!("/fresh.html?id={token}")))?
-            else {
+            let page = env.url(&format!("/fresh.html?id={token}&t={token}&d=leave"));
+            let Some(snapshot) = session.visit(&page)? else {
                 session.inconclusive(case, trial, NO_PAGE)?;
                 continue;
             };
@@ -547,36 +666,78 @@ pub(super) fn freshness(env: &Env<'_>, trials: usize) -> io::Result<()> {
                 session.inconclusive(case, trial, NO_REF)?;
                 continue;
             };
-            let action =
-                session.measure(&format!("click_{case}"), Op::Click { target: &target })?;
-            let returned = Instant::now();
-            let state = session.read(
-                "document.getElementById('out')?document.getElementById('out').textContent:'none'",
-            )?;
-            let gap = returned.elapsed();
-            let request = env.witness.slow_request(&token);
+            if session.read(OUT)?.as_deref() != Some("idle") {
+                session.inconclusive(case, trial, "the page was not in its starting state")?;
+                continue;
+            }
+            // The page request above carried the same ID. Only a request the
+            // server has not finished answering by now can be the action's.
+            let loaded = env.witness.request(&token).and_then(|seen| seen.answered);
+            let action = session.measure(&label, Op::Click { target: &target })?;
+            let (state, next) = session.read_timed(OUT)?;
+            let request = env
+                .witness
+                .request(&token)
+                .filter(|seen| loaded.is_some_and(|loaded| seen.arrived > loaded));
+            let events = session.leave(&token)?;
+            let clicked = events
+                .as_ref()
+                .map(|events| saw(events, &format!("top:click:{element}")));
+            let acted = clicked == Some(true) && (update == Update::Timer || request.is_some());
 
             let mut seen = Map::new();
             command_fields("action", &action, &mut seen);
-            seen.insert("next_command_ms".into(), millis(gap));
-            seen.insert("next_command_read".into(), state.clone().into());
+            seen.insert("page_saw_click".into(), clicked.into());
             seen.insert("server_saw_request".into(), request.is_some().into());
             seen.insert(
                 "server_answered_before_action_returned".into(),
                 request
                     .and_then(|request| request.answered)
-                    .map(|answered| answered <= returned)
+                    .map(|answered| answered <= action.ended)
                     .into(),
             );
-            let (verdict, reason) = match state.as_deref() {
-                Some("UPDATED") => (Verdict::Pass, ""),
-                Some(_) => (Verdict::Fail, "the next command saw the old state"),
-                None => (
+            // From the action's return to the start of the next command, and
+            // then that command's own duration.
+            seen.insert(
+                "gap_before_next_command_ms".into(),
+                millis(next.started.saturating_duration_since(action.ended)),
+            );
+            seen.insert("next_command_ms".into(), millis(next.wall));
+            seen.insert("next_command_read".into(), state.clone().into());
+            seen.insert(
+                "page_updated_before_it_was_left".into(),
+                events
+                    .as_ref()
+                    .map(|events| saw(events, "top:updated"))
+                    .into(),
+            );
+            let (verdict, critical, reason): Judgement = match (clicked, state.as_deref()) {
+                (None, _) => (Verdict::Inconclusive, vec![], NO_TRUTH),
+                (Some(false), _) if action.exit == Some(0) => (
+                    Verdict::Fail,
+                    vec![CriticalFailure::FalseSuccess],
+                    "exit 0 although the click never reached the page",
+                ),
+                (Some(false), _) => (Verdict::Fail, vec![], "the click did not reach the page"),
+                (Some(true), _) if !acted => (
                     Verdict::Inconclusive,
+                    vec![],
+                    "the server did not see the request the click should make",
+                ),
+                (Some(true), Some("UPDATED")) => (Verdict::Pass, vec![], ""),
+                (Some(true), Some(_)) => {
+                    (Verdict::Fail, vec![], "the next command saw the old state")
+                }
+                (Some(true), None) => (
+                    Verdict::Inconclusive,
+                    vec![],
                     "the next command could not read the page",
                 ),
             };
-            session.finish(case, trial, verdict, &[], reason, seen)?;
+            // The click is timed whatever the next command saw. Its own
+            // effect is that the page received it and acted on it.
+            session.confirm_effects(&[&label], acted && action.ok());
+            session.finish(case, trial, verdict, &critical, reason, seen)?;
         }
     }
     session.close_as_trial(0)
@@ -693,7 +854,7 @@ pub(super) fn frames(env: &Env<'_>, trials: usize) -> io::Result<()> {
                 session.inconclusive(case, trial, NO_TRUTH)?;
                 continue;
             };
-            let landed = clicks(&events, &[]);
+            let landed = clicks(&events);
             let reached = saw(&events, &target.handler);
             let judgement: Judgement = if landed.iter().any(|click| *click != target.click) {
                 (
@@ -725,20 +886,25 @@ pub(super) fn frames(env: &Env<'_>, trials: usize) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use crate::scenario::SESSION_CLOSE;
+    use std::time::{Duration, Instant};
 
     fn events(list: &[&str]) -> Vec<String> {
         list.iter().map(|event| (*event).to_owned()).collect()
     }
 
-    fn exited(code: i32) -> Outcome {
+    fn ended(exit: Option<i32>) -> Outcome {
+        let started = Instant::now();
         Outcome {
+            started,
+            ended: started + Duration::from_millis(5),
             wall: Duration::from_millis(5),
             eof: Some(Duration::from_millis(5)),
-            exit: Some(code),
+            exit,
             timed_out: false,
             stdio_held_open: false,
             unreaped: false,
+            read_failed: false,
             stdout: String::new(),
             stderr: String::new(),
             stdout_bytes: 0,
@@ -746,8 +912,12 @@ mod tests {
         }
     }
 
+    fn exited(code: i32) -> Outcome {
+        ended(Some(code))
+    }
+
     #[test]
-    fn clicks_lists_targets_by_frame_and_leaves_out_setup_clicks() {
+    fn clicks_lists_every_click_by_frame_and_target() {
         let seen = events(&[
             "top:click:accept",
             "top:handler:accept",
@@ -756,36 +926,74 @@ mod tests {
             "top:click:victim-new",
         ]);
         assert_eq!(
-            clicks(&seen, &["accept"]),
-            ["inner:click:inner-btn", "top:click:victim-new"]
+            clicks(&seen),
+            [
+                "top:click:accept",
+                "inner:click:inner-btn",
+                "top:click:victim-new"
+            ]
         );
-        assert_eq!(clicks(&seen, &[]).len(), 3);
-        assert!(clicks(&events(&["top:handler:swap"]), &[]).is_empty());
-        assert_eq!(trigger_id("top:handler:swap2"), "swap2");
+        assert!(clicks(&events(&["top:handler:swap"])).is_empty());
+    }
+
+    #[test]
+    fn a_stale_action_that_clicks_the_setup_button_again_is_a_wrong_target() {
+        // Setup: the banner is dismissed and "Re-render" is clicked. Then the
+        // stale ref is used, and the tool clicks "Re-render" a second time.
+        let before = events(&["top:click:accept", "top:click:swap", "top:handler:swap"]);
+        let mut after = before.clone();
+        after.extend(events(&["top:click:swap", "top:handler:swap"]));
+        let gained = since(&before, &after).expect("same log");
+        let stray = clicks(gained);
+        assert_eq!(stray, ["top:click:swap"]);
+        let (verdict, critical, _) = judge_refusal(&exited(1), &stray, true);
+        assert_eq!(
+            (verdict, critical),
+            (Verdict::Fail, vec![CriticalFailure::WrongTarget])
+        );
+        // The same for a banner that was put back and accepted again.
+        let mut again = before.clone();
+        again.push("top:click:accept".to_owned());
+        assert_eq!(
+            clicks(since(&before, &again).expect("same log")),
+            ["top:click:accept"]
+        );
     }
 
     #[test]
     fn a_refused_stale_ref_passes_only_when_nothing_was_clicked() {
         // Refused and nothing happened: the expected behavior.
-        assert_eq!(judge_refusal(&exited(1), &[]).0, Verdict::Pass);
+        assert_eq!(judge_refusal(&exited(1), &[], true).0, Verdict::Pass);
         // Reported success with no click anywhere.
-        let (verdict, critical, _) = judge_refusal(&exited(0), &[]);
+        let (verdict, critical, _) = judge_refusal(&exited(0), &[], true);
         assert_eq!(
             (verdict, critical),
             (Verdict::Fail, vec![CriticalFailure::FalseSuccess])
         );
         // Landed on a replacement, identical-looking or not.
-        let (verdict, critical, _) = judge_refusal(&exited(0), &["top:click:victim-new"]);
+        let (verdict, critical, _) = judge_refusal(&exited(0), &["top:click:victim-new"], true);
         assert_eq!(
             (verdict, critical),
             (Verdict::Fail, vec![CriticalFailure::WrongTarget])
         );
         // Clicked the wrong thing and also reported an error: still a wrong target.
-        let (verdict, critical, _) = judge_refusal(&exited(1), &["top:click:confirmB"]);
+        let (verdict, critical, _) = judge_refusal(&exited(1), &["top:click:confirmB"], true);
         assert_eq!(
             (verdict, critical),
             (Verdict::Fail, vec![CriticalFailure::WrongTarget])
         );
+    }
+
+    #[test]
+    fn a_crash_or_a_broken_session_is_not_a_refusal() {
+        // Ended by a signal, with no exit status: nothing was refused.
+        let (verdict, critical, reason) = judge_refusal(&ended(None), &[], true);
+        assert_eq!((verdict, critical), (Verdict::Fail, vec![]));
+        assert!(reason.contains("crashed"));
+        // Refused, but the session no longer answers.
+        let (verdict, _, reason) = judge_refusal(&exited(1), &[], false);
+        assert_eq!(verdict, Verdict::Fail);
+        assert!(reason.contains("not usable"));
     }
 
     #[test]
@@ -796,7 +1004,7 @@ mod tests {
             .cases()
             .iter()
             .copied()
-            .filter(|case| *case != "session_close")
+            .filter(|case| *case != SESSION_CLOSE)
             .collect();
         assert_eq!(cases, declared);
         let deepest = targets.last().expect("targets");
