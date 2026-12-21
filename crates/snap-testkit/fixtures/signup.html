@@ -7,10 +7,15 @@
 <button id="go" type="submit">Create account</button>
 <div id="err" role="alert"></div></form>
 <a href="/spa.html">Privacy policy</a></main>
+<script src="/t.js"></script>
 <script>
-document.getElementById('f').addEventListener('submit',e=>{e.preventDefault();
-const em=document.getElementById('email').value;
-if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(em)){document.getElementById('err').textContent='Enter a valid email address';return;}
-if(!document.getElementById('terms').checked){document.getElementById('err').textContent='Accept the terms';return;}
+// The page accepts only the exact synthetic values the benchmark types, so the
+// success state proves that every field really received its input.
+document.getElementById('f').addEventListener('submit',function(e){e.preventDefault();
+var err=document.getElementById('err'),em=document.getElementById('email').value;
+if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(em)){err.textContent='Enter a valid email address';return;}
+if(document.getElementById('pw').value!=='synthetic-password-1'){err.textContent='Enter the expected password';return;}
+if(!document.getElementById('terms').checked){err.textContent='Accept the terms';return;}
+ev('handler:submit-ok');
 document.querySelector('main').innerHTML='<h1>Welcome, '+em.split('@')[0]+'!</h1><button id="again">Start over</button>';});
 </script></body></html>

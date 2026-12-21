@@ -3,21 +3,70 @@
 //! The definitions here are the ones `PLAN.md` gates on. Changing one changes
 //! what a published result means, so each has a test that pins its behavior.
 
+use std::time::Duration;
+
+/// Slack added to a tool's stated timeout before an overrun counts as a hang.
+pub const DEADLINE_SLACK: Duration = Duration::from_secs(2);
+/// How long a command may run when its tool states no timeout for it.
+pub const UNSTATED_LIMIT: Duration = Duration::from_secs(60);
+
+/// The wall time beyond which a command counts as a hang.
+///
+/// This is the tool's own stated timeout plus two seconds, or sixty seconds
+/// when the tool states none.
+pub fn hang_threshold(stated: Option<Duration>) -> Duration {
+    stated.map_or(UNSTATED_LIMIT, |timeout| timeout + DEADLINE_SLACK)
+}
+
 /// Outcomes that count against a tool's reliability, per `PLAN.md` §6.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CriticalFailure {
-    /// An action landed on an element that stands for a different entity than
-    /// the one its ref was issued for.
+    /// An action landed on an element other than the one its ref was issued
+    /// for. A tool cannot know that a replacement stands for the same thing,
+    /// so a click that lands on an identical-looking replacement counts too.
     WrongTarget,
     /// The command exited 0 although the action did not happen.
     FalseSuccess,
-    /// The command had not exited when the harness deadline expired.
+    /// The command outlived [`hang_threshold`], was killed at the harness
+    /// ceiling, or left the caller's pipes open after it exited.
     Hang,
-    /// A session process or profile outlived `close`, or outlived the daemon
-    /// after one further command ran.
+    /// A session process or profile directory was still present five seconds
+    /// after `close`, or after the daemon was killed and one further command
+    /// had run.
     Leak,
-    /// The session stayed unusable until it was killed out of band.
+    /// Three consecutive commands failed and the tool's own close and reopen
+    /// did not restore the session.
     UnrecoverableSession,
+}
+
+/// The outcome of one trial against the behavior the case expects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Verdict {
+    /// The expected behavior was observed, with independent evidence.
+    Pass,
+    /// The tool did something other than the expected behavior.
+    Fail,
+    /// The trial could not be judged: a precondition failed, or the evidence
+    /// needed for a verdict was not available. Never counted as a pass.
+    Inconclusive,
+}
+
+impl Verdict {
+    pub const ALL: [Self; 3] = [Self::Pass, Self::Fail, Self::Inconclusive];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|verdict| verdict.as_str() == name)
+    }
 }
 
 impl CriticalFailure {
@@ -165,6 +214,27 @@ mod tests {
         assert!(close(drift(100.0, 92.0), 0.08));
         assert_eq!(drift(0.0, 0.0), 0.0);
         assert!(drift(0.0, 1.0).is_infinite());
+    }
+
+    #[test]
+    fn hang_threshold_is_the_stated_timeout_plus_slack_or_sixty_seconds() {
+        assert_eq!(
+            hang_threshold(Some(Duration::from_secs(5))),
+            Duration::from_secs(7)
+        );
+        assert_eq!(
+            hang_threshold(Some(Duration::from_secs(15))),
+            Duration::from_secs(17)
+        );
+        assert_eq!(hang_threshold(None), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn verdict_names_round_trip() {
+        for verdict in Verdict::ALL {
+            assert_eq!(Verdict::parse(verdict.as_str()), Some(verdict));
+        }
+        assert_eq!(Verdict::parse("clean"), None);
     }
 
     #[test]

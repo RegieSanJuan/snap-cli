@@ -1,9 +1,12 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Frames — Bench</title></head><body>
+<script src="/t.js"></script>
 <h1>Frames and shadow DOM</h1>
 <div id="open-host"></div><div id="closed-host"></div>
-<iframe title="Level one" src="/inner.html" width="400" height="200"></iframe>
-<iframe title="Other origin" src="http://localhost:{{PORT}}/xo.html" width="400" height="80"></iframe>
 <script>
-var o=document.getElementById('open-host').attachShadow({mode:'open'});o.innerHTML='<button onclick="this.textContent+=\' clicked\'">Open shadow button</button>';
-var c=document.getElementById('closed-host').attachShadow({mode:'closed'});c.innerHTML='<button onclick="this.textContent+=\' clicked\'">Closed shadow button</button>';
+var T=encodeURIComponent(new URLSearchParams(location.search).get('t')||'');
+var o=document.getElementById('open-host').attachShadow({mode:'open'});o.innerHTML='<button id="open-btn">Open shadow button</button>';o.getElementById('open-btn').onclick=function(){ev('handler:open-shadow')};
+var c=document.getElementById('closed-host').attachShadow({mode:'closed'});c.innerHTML='<button id="closed-btn">Closed shadow button</button>';c.getElementById('closed-btn').onclick=function(){ev('handler:closed-shadow')};
+function frame(title,src){var f=document.createElement('iframe');f.title=title;f.width=400;f.height=160;f.src=src;document.body.appendChild(f);}
+frame('Level one','/inner.html?t='+T+'&f=inner');
+frame('Other origin','http://localhost:{{PORT}}/xo.html?t='+T+'&f=xo');
 </script></body></html>

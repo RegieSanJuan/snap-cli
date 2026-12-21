@@ -9,8 +9,9 @@ Usage: cargo xtask <command>
 
 Commands:
   bench           Run the browser CLI benchmark and write raw results
-  bench-report    Print the tables for one result directory
-  bench-compare   Compare p50 latency between two result directories
+  bench-report    Print the tables for one run, and check gate eligibility
+  bench-compare   Check repeatability between two runs
+  bench-cleanup   Finish the cleanup of an interrupted run
   fixtures        Serve the offline fixtures until interrupted
   help            Print this message
 
@@ -24,6 +25,7 @@ fn main() -> ExitCode {
         "bench" => bench::run(&rest),
         "bench-report" => bench::report(&rest),
         "bench-compare" => bench::compare(&rest),
+        "bench-cleanup" => bench::cleanup(&rest),
         "fixtures" => bench::fixtures(&rest),
         "help" | "--help" | "-h" => {
             println!("{HELP}");

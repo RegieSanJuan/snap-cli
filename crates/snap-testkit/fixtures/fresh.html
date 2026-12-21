@@ -1,7 +1,20 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Freshness — Bench</title></head><body>
-<button onclick="setTimeout(function(){document.getElementById('out').textContent='UPDATED'},200)">Timer 200</button>
-<button onclick="setTimeout(function(){document.getElementById('out').textContent='UPDATED'},800)">Timer 800</button>
-<button onclick="fetch('/slow?ms=200').then(function(){document.getElementById('out').textContent='UPDATED'})">Fetch 200</button>
-<button onclick="fetch('/slow?ms=800').then(function(){document.getElementById('out').textContent='UPDATED'})">Fetch 800</button>
-<button onclick="fetch('/slow?ms=200&cache=no-store').then(function(){document.getElementById('out').textContent='UPDATED'})">Fetch 200 no-store</button>
-<p id="out">idle</p></body></html>
+<button onclick="later(0)">Timer 0</button>
+<button onclick="later(200)">Timer 200</button>
+<button onclick="later(450)">Timer 450</button>
+<button onclick="later(800)">Timer 800</button>
+<button onclick="load(200,'')">Fetch 200</button>
+<button onclick="load(800,'')">Fetch 800</button>
+<button onclick="load(200,'&cache=no-store')">Fetch 200 no-store</button>
+<button onclick="load(800,'&cache=no-store')">Fetch 800 no-store</button>
+<a id="nav" href="#">Navigate 200</a>
+<p id="out">idle</p>
+<script>
+// `id` makes every request of a trial unique, so no cached response can hide
+// the delay, and lets the server report when it saw the request.
+var ID=new URLSearchParams(location.search).get('id')||'none';
+function updated(){document.getElementById('out').textContent='UPDATED';}
+function later(ms){setTimeout(updated,ms);}
+function load(ms,extra){fetch('/slow?ms='+ms+'&id='+encodeURIComponent(ID)+extra).then(updated);}
+document.getElementById('nav').href='/slow?ms=200&id='+encodeURIComponent(ID);
+</script></body></html>

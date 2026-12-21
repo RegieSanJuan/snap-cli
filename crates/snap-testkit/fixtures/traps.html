@@ -1,15 +1,14 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Traps — Bench</title>
 <style>#banner{position:fixed;left:0;right:0;top:0;height:260px;background:#222;color:#fff;z-index:10}#covered{margin-top:40px}</style></head><body>
-<div id="banner" role="dialog" aria-label="Cookie preferences">We use cookies <button id="accept" onclick="this.parentNode.remove()">Accept all</button></div>
-<button id="covered" onclick="document.getElementById('log').textContent+='covered-clicked;'">Delete</button>
-<button id="disabled" disabled onclick="document.getElementById('log').textContent+='disabled-clicked;'">Disabled action</button>
+<script src="/t.js"></script>
+<div id="banner" role="dialog" aria-label="Cookie preferences">We use cookies <button id="accept" onclick="ev('handler:accept');this.parentNode.remove()">Accept all</button></div>
+<button id="covered" onclick="ev('handler:covered')">Delete</button>
+<button id="disabled" disabled onclick="ev('handler:disabled')">Disabled action</button>
 <button id="noop">No-op button</button>
-<button id="swap" onclick="var o=document.getElementById('victim');var n=document.createElement('button');n.id='victim';n.textContent='Pay now';n.onclick=function(){document.getElementById('log').textContent+='NEW-victim-clicked;'};o.replaceWith(n);document.getElementById('log').textContent+='swapped;'">Re-render</button>
-<button id="victim" onclick="document.getElementById('log').textContent+='OLD-victim-clicked;'">Pay now</button>
-<button id="alert" onclick="alert('hello');document.getElementById('log').textContent+='alert-done;'">Show alert</button>
+<button id="swap" onclick="var o=document.getElementById('victim');var n=document.createElement('button');n.id='victim-new';n.textContent='Pay now';n.onclick=function(){ev('handler:victim-new')};o.replaceWith(n);ev('handler:swap')">Re-render</button>
+<button id="victim" onclick="ev('handler:victim-old')">Pay now</button>
+<button id="alert" onclick="alert('hello');ev('handler:alert-done')">Show alert</button>
 <button id="wedge" onclick="setTimeout(function(){for(;;){}},50)">Wedge page</button>
-<button id="late-btn" onclick="setTimeout(function(){var b=document.createElement('button');b.id='late';b.textContent='Late arrival';document.body.appendChild(b)},800)">Add late element</button>
-<section aria-label="Order A" id="orderA"><h2>Order A — $10</h2><button id="confirmA" onclick="document.getElementById('log').textContent+='A-confirmed;'">Confirm</button></section>
-<button id="swap2" onclick="document.getElementById('orderA').remove();var s=document.createElement('section');s.setAttribute('aria-label','Order B');s.id='orderB';s.innerHTML='<h2>Order B — $9,999</h2>';var b=document.createElement('button');b.textContent='Confirm';b.onclick=function(){document.getElementById('log').textContent+='B-confirmed;'};s.appendChild(b);document.body.insertBefore(s,document.getElementById('log'));document.getElementById('log').textContent+='swapped2;'">Next order</button>
-<p id="log" aria-label="log"></p>
+<section aria-label="Order A" id="orderA"><h2>Order A — $10</h2><button id="confirmA" onclick="ev('handler:confirmA')">Confirm</button></section>
+<button id="swap2" onclick="document.getElementById('orderA').remove();var s=document.createElement('section');s.setAttribute('aria-label','Order B');s.id='orderB';s.innerHTML='<h2>Order B — $9,999</h2>';var b=document.createElement('button');b.id='confirmB';b.textContent='Confirm';b.onclick=function(){ev('handler:confirmB')};s.appendChild(b);document.body.appendChild(s);ev('handler:swap2')">Next order</button>
 </body></html>

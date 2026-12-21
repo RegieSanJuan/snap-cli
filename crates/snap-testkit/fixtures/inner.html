@@ -1,1 +1,4 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Level 1</title></head><body><button onclick="this.textContent+=' clicked'">Inner button</button><iframe title="Level two" src="/inner2.html" width="300" height="80"></iframe></body></html>
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Level 1</title></head><body>
+<script src="/t.js"></script>
+<button id="inner-btn" onclick="ev('handler:inner')">Inner button</button>
+<script>var f=document.createElement('iframe');f.title='Level two';f.width=300;f.height=80;f.src='/inner2.html?t='+encodeURIComponent(new URLSearchParams(location.search).get('t')||'')+'&f=inner2';document.body.appendChild(f);</script></body></html>
