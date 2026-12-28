@@ -71,6 +71,8 @@ cargo xtask bench --browser "/path/to/chrome"
 
 The smoke run observes leftovers and stops only its own overrunning command. Destructive cases require both `--disposable-runner` and `SNAP_BENCH_DISPOSABLE_RUNNER=1` on a disposable host. [benchmarks/README.md](benchmarks/README.md) covers browser pinning with `--browser-sha256`, the scenarios, output files, and limits.
 
+The [manual hosted G0 workflow](benchmarks/README.md#hosted-g0) runs two full benchmarks per platform in a private mirror and archives the evidence.
+
 ## Documentation
 
 - [PLAN.md](PLAN.md) — Roadmap, launch contract, benchmark definitions, gates, and issue plan

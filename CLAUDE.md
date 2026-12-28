@@ -36,6 +36,8 @@ cargo xtask bench-cleanup target/bench/<run>            # remove verified unused
 cargo xtask fixtures                                    # serve the offline fixtures
 ```
 
+For #19, dispatch [Hosted G0](benchmarks/README.md#hosted-g0) manually in a private mirror on disposable hosts only. Check both platform summaries and archive the evidence before recording the decision.
+
 ## Issue tracker & roadmap
 
 - Issues and milestones live in GitHub (`RegieSanJuan/snap-cli`); use the `gh` CLI (`gh issue list`, `gh issue view <n> --comments`).

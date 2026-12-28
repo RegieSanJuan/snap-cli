@@ -62,6 +62,17 @@ cargo xtask fixtures
 
 **The default run only observes leftovers.** It asks tools to close sessions normally. Even with `--scenarios all` or `--profile g0`, it records each planned `frozen`, `daemon-kill` and `client-kill` trial as inconclusive unless both disposable settings above are present. Use both only on a runner you will discard. A mismatched `--browser-sha256` stops the run before measurement. All 15 scenarios are required for G0. Hosted runs and the decision remain pending under #19.
 
+## Hosted G0
+
+Use the manual [Hosted G0 workflow](../.github/workflows/g0.yml) in a private benchmark mirror at the approved commit. Restrict read access to the evidence reviewers. Public dispatches fail closed because Actions artifacts would expose unreviewed output. The workflow never runs on pushes or pull requests.
+
+- For full pairs, select `long-running`. Supply dedicated cloud VMs registered as single-job Actions runners with labels `g0-disposable-linux-x64` and `g0-disposable-macos-arm64`. Destroy each VM after its job. Install stable Rust, Node 22 or newer, npm, curl, unzip, shasum and Chrome system dependencies. Run as an unprivileged user with browser sandbox support.
+- The `github-hosted` option uses `ubuntu-24.04` and `macos-15`. The [six-hour job limit](https://docs.github.com/en/actions/reference/limits) may interrupt even one full run. The measurement step stops at 320 minutes on these images or 7080 minutes on long-running hosts to leave time for upload. A timeout blocks G0. Never combine partial runs.
+- Both jobs verify the machine architecture and Chrome for Testing 159.0.8154.112 archive hash. The harness checks the executable pin. Each host runs the locked competitors twice in sequence with seed 19, checks both reports with `--gate` and compares the pair at 10%.
+- Each platform uploads raw records, metadata, captured samples, logs, reports and a decision summary when available, even on failure. The upload excludes `run.json`. Copy the private archives to restricted storage before artifact expiry. A lost runner or hard cancellation can prevent upload.
+
+For each eligible Linux pair, the workflow checks each run separately using exact per-class counts from §6.4. Either primary Playwright arm can demonstrate the gap. Only the default agent-browser arm counts. Each tool must reach 5% in a class in each run. If neither reaches 1%, stop. Any other shortfall leaves the gap unproven. The combined decision requires both jobs including uploads to succeed. Record the commit, run links, archive locations, eligibility, drift, Linux classes and counts, and pass, hold or stop decision under #19 before advancing. Keep private material out of public issues.
+
 ## Scenarios
 
 | Name | In the smoke default | What it does |

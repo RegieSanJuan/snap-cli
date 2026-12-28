@@ -1,0 +1,93 @@
+name: Hosted G0
+
+on:
+  workflow_dispatch:
+    inputs:
+      runners:
+        description: Dedicated disposable hosts in a private benchmark mirror
+        type: choice
+        options: [long-running, github-hosted]
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  pair:
+    # Unredacted evidence must stay private until publication review.
+    if: github.event.repository.private
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux64
+            image: ubuntu-24.04
+            dedicated: g0-disposable-linux-x64
+            machine: Linux-x86_64
+            binary: chrome
+            archive: 6b10f4a9d82f26bff4c2ad4884f3ff955245de7cd8c9ec0745eee485fdd2f4eb
+            digest: 24768d3628534b47574b567b2c08b74ccf8ee00a13c60bc1ad5937a47e609467
+          - platform: mac-arm64
+            image: macos-15
+            dedicated: g0-disposable-macos-arm64
+            machine: Darwin-arm64
+            binary: Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing
+            archive: 5e17989f49537c43cc79c976d395f59fdae24d3e5c819922fd7ead662d9ad743
+            digest: 52ceb7e3755e2e27cfbf1ae0d21c8f78432cca48e3bd89d18f8a527ec7e77b78
+    runs-on: ${{ inputs.runners == 'github-hosted' && matrix.image || matrix.dedicated }}
+    timeout-minutes: ${{ inputs.runners == 'github-hosted' && 360 || 7140 }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare pinned browser and competitors
+        env:
+          VERSION: 159.0.8154.112
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          mkdir -p target/g0
+          test "$(uname -s)-$(uname -m)" = "${{ matrix.machine }}"
+          node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)'
+          npm ci --prefix benchmarks/competitors
+          cargo build --locked -p xtask
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 --max-time 600 -o chrome.zip \
+            "https://storage.googleapis.com/chrome-for-testing-public/$VERSION/$PLATFORM/chrome-$PLATFORM.zip"
+          echo "${{ matrix.archive }}  chrome.zip" | shasum -a 256 -c -
+          unzip -q chrome.zip
+          echo "BROWSER=$RUNNER_TEMP/chrome-$PLATFORM/${{ matrix.binary }}" >> "$GITHUB_ENV"
+      - name: Measure both runs and check G0
+        timeout-minutes: ${{ inputs.runners == 'github-hosted' && 320 || 7080 }}
+        env:
+          PINNED_SHA256: ${{ matrix.digest }}
+          SNAP_BENCH_DISPOSABLE_RUNNER: '1'
+        run: bash benchmarks/g0.sh
+      - name: Archive available evidence without private cleanup credentials
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: g0-${{ matrix.platform }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          path: |
+            target/g0/*.log
+            target/g0/*.md
+            target/g0/*/metadata.json
+            target/g0/*/results.jsonl
+            target/g0/*/report.md
+            target/g0/*/artifacts/**/*.txt
+
+  decision:
+    if: always()
+    needs: pair
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Record combined decision
+        run: |
+          if [[ '${{ needs.pair.result }}' != success ]]; then
+            echo 'G0 blocked. Check privacy, both pairs, Linux rates and evidence uploads. Core stays closed.' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo 'G0 checks passed on both platforms. Record the evidence and owner decision under #19 before Core.' >> "$GITHUB_STEP_SUMMARY"
