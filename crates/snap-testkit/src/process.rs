@@ -845,6 +845,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_profile_argument_must_lie_strictly_inside_the_private_directory() {
         fn found(command: &str) -> Option<&str> {
@@ -894,14 +895,18 @@ mod tests {
         let table = table(BYSTANDERS);
         let owned = BTreeSet::new();
         assert_eq!(select_targets(&table, &owned, &runs_profile), (vec![], 0));
-        // And of the four, only the last two even carry the argument.
+        // Only Unix listings have supported absolute profile paths.
         let carrying: Vec<u32> = [10, 11, 12, 13]
             .into_iter()
             .filter(|pid| runs_profile(&id(*pid, ""), table.get(*pid).expect("row")))
             .collect();
+        #[cfg(unix)]
         assert_eq!(carrying, vec![12, 13]);
+        #[cfg(not(unix))]
+        assert!(carrying.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn processes_using_a_directory_are_found_for_observation() {
         let table = table(BYSTANDERS);
@@ -921,6 +926,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_process_that_now_runs_another_program_is_left_alone() {
         // Process 13 was owned. It has since started another program without
@@ -938,6 +944,32 @@ mod tests {
             select_targets(&table(&after_exec), &owned, &runs_profile),
             (vec![], 1)
         );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn unsupported_process_observation_grants_no_authority() {
+        let private = Path::new(r"C:\scratch\a0");
+        assert_eq!(
+            profile_argument(r"browser --user-data-dir=C:\scratch\a0\p", private),
+            None
+        );
+        let owned = [id(13, "Mon Dec 21 12:20:03 2026")].into();
+        assert_eq!(
+            select_targets(&table(BYSTANDERS), &owned, &runs_profile),
+            (vec![], 1)
+        );
+        assert_eq!(
+            ProcessTable::capture().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        let result = kill_verified(
+            &KillPermit::for_disposable_runner(),
+            &BTreeSet::new(),
+            &runs_profile,
+            Duration::ZERO,
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
     }
 
     #[test]

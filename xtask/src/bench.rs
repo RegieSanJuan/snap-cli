@@ -2257,7 +2257,7 @@ mod tests {
         };
         let run = root.join("run");
         fs::create_dir_all(&run).expect("run dir");
-        fs::create_dir_all(provenance.scratch.join("a0/t")).expect("scratch");
+        fs::create_dir_all(provenance.scratch.join("a0").join("t")).expect("scratch");
         fs::write(provenance.scratch.join(SCRATCH_PROOF), &provenance.nonce).expect("proof");
         fs::write(
             run.join("run.json"),
@@ -2271,6 +2271,7 @@ mod tests {
         cleanup(&args(&[&run.to_string_lossy()]))
     }
 
+    #[cfg(unix)]
     #[test]
     fn cleanup_removes_the_scratch_directory_of_a_run_that_is_over() {
         let (run, provenance) = finished_run("cleanup-done");
@@ -2287,6 +2288,7 @@ mod tests {
         remove_run(run);
     }
 
+    #[cfg(unix)]
     #[test]
     fn cleanup_refuses_while_the_run_is_still_going() {
         let (run, mut provenance) = finished_run("cleanup-active");
@@ -2303,7 +2305,20 @@ mod tests {
         let refused = fails(run_cleanup(&run));
         assert!(refused.contains("still active"), "{refused}");
         assert!(refused.contains("Nothing was removed"));
-        assert!(provenance.scratch.join("a0/t").is_dir());
+        assert!(provenance.scratch.join("a0").join("t").is_dir());
+        remove_run(run);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn cleanup_preserves_scratch_without_process_observation() {
+        let (run, provenance) = finished_run("cleanup-unsupported");
+        let refused = fails(run_cleanup(&run));
+        assert!(
+            refused.contains("process table could not be read"),
+            "{refused}"
+        );
+        assert!(provenance.scratch.join("a0").join("t").is_dir());
         remove_run(run);
     }
 
@@ -2342,7 +2357,7 @@ mod tests {
         assert!(rewrite(&|v| v["run_id"] = json!("../../etc")).contains("no valid run ID"));
         assert!(rewrite(&|v| v["schema"] = json!("other/v1")).contains("not of schema"));
         // Nothing was touched by any of those.
-        assert!(provenance.scratch.join("a0/t").is_dir() && other.is_dir());
+        assert!(provenance.scratch.join("a0").join("t").is_dir() && other.is_dir());
 
         fs::remove_file(run.join("run.json")).expect("remove");
         assert!(fails(run_cleanup(&run)).contains("run.json is missing"));
@@ -2360,7 +2375,7 @@ mod tests {
         std::os::unix::fs::symlink(&elsewhere, &provenance.scratch).expect("link");
         let refused = fails(run_cleanup(&run));
         assert!(refused.contains("a link or a file"), "{refused}");
-        assert!(elsewhere.join("a0/t").is_dir());
+        assert!(elsewhere.join("a0").join("t").is_dir());
         // A plain file in its place is not removed either.
         fs::remove_file(&provenance.scratch).expect("unlink");
         fs::write(&provenance.scratch, "x").expect("file");
@@ -2375,6 +2390,7 @@ mod tests {
         remove_run(run);
     }
 
+    #[cfg(unix)]
     #[test]
     fn cleanup_of_one_run_leaves_another_runs_directory_alone() {
         let (first, one) = finished_run("cleanup-one");
@@ -2385,7 +2401,7 @@ mod tests {
             code(ExitCode::SUCCESS)
         );
         assert!(!one.scratch.exists());
-        assert!(two.scratch.join("a0/t").is_dir());
+        assert!(two.scratch.join("a0").join("t").is_dir());
         remove_run(first);
         remove_run(second);
     }
@@ -2393,19 +2409,22 @@ mod tests {
     #[test]
     fn cleanup_waits_for_everything_that_may_still_use_the_directory() {
         let (run, provenance) = finished_run("cleanup-in-use");
-        let profile = provenance.scratch.join("a0/t/p1");
-        let rows = format!(
-            "   40     1   9000 S    Mon Dec 21 12:14:26 2026     /Apps/Browser --headless --user-data-dir={}\n   41     1   9000 S    Mon Dec 21 12:14:27 2026     /usr/bin/tail -f {}/a0/w/log\n   50     1   5000 S    Mon Dec 21 12:14:25 2026     node daemon.js\n",
-            profile.display(),
-            provenance.scratch.display()
-        );
-        // A browser still runs with a profile inside the directory.
-        let refusal = cleanup_refusal(&provenance, &listing(&rows), &[]).expect("refusal");
-        assert!(
-            refusal.contains("1 processes still run with a profile"),
-            "{refusal}"
-        );
-        assert!(refusal.contains("[40]") && refusal.contains("stops nothing"));
+        #[cfg(unix)]
+        {
+            let profile = provenance.scratch.join("a0/t/p1");
+            let rows = format!(
+                "   40     1   9000 S    Mon Dec 21 12:14:26 2026     /Apps/Browser --headless --user-data-dir={}\n   41     1   9000 S    Mon Dec 21 12:14:27 2026     /usr/bin/tail -f {}/a0/w/log\n   50     1   5000 S    Mon Dec 21 12:14:25 2026     node daemon.js\n",
+                profile.display(),
+                provenance.scratch.display()
+            );
+            // A browser still runs with a profile inside the directory.
+            let refusal = cleanup_refusal(&provenance, &listing(&rows), &[]).expect("refusal");
+            assert!(
+                refusal.contains("1 processes still run with a profile"),
+                "{refusal}"
+            );
+            assert!(refusal.contains("[40]") && refusal.contains("stops nothing"));
+        }
         // A daemon the run recorded is still running.
         let daemon = identity(50, "Mon Dec 21 12:14:25 2026");
         let quiet = "   50     1   5000 S    Mon Dec 21 12:14:25 2026     node daemon.js\n";
