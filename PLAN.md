@@ -290,6 +290,8 @@ Thresholds are the ones the owner approved. Every gate is evaluated from raw ben
 
 **If neither incumbent shows any critical-failure class at 1% or more on Linux, stop.**
 
+The [manual hosted workflow](benchmarks/README.md#hosted-g0) evaluates the Linux gap separately in both runs using unrounded counts for primary arms. Hosted evidence and the #19 decision are pending.
+
 ### G1. Does the minimal core meet the targets? End of the two-week Core stage.
 
 | ID | Measure | Pass | If it fails |
