@@ -33,7 +33,7 @@ This installs the pinned tools under `benchmarks/competitors/node_modules/`, whi
 # A quick check with small samples, about ten minutes
 cargo xtask bench --browser "/path/to/chrome"
 
-# Include parallel sessions. Destructive cases are recorded as inconclusive.
+# Include parallel sessions and the additional reliability cases. Destructive cases are recorded as inconclusive.
 cargo xtask bench --browser "/path/to/chrome" --scenarios all
 
 # Disposable runner only. Set BROWSER to Chrome for Testing and PINNED_SHA256
@@ -60,7 +60,7 @@ cargo xtask fixtures
 
 `SNAP_BENCH_BROWSER` can replace `--browser`. Run `cargo xtask bench --help` for every option, including `--arms`, `--trials`, `--set <scenario>=<n>`, `--seed`, and `--ceiling-ms`. A gate run must match the full G0 plan for arms, scenarios and trial counts.
 
-**The default run only observes leftovers.** It asks tools to close sessions normally. Even with `--scenarios all` or `--profile g0`, it records each planned `frozen` and `daemon-kill` trial as inconclusive unless both disposable settings above are present. Use both only on a runner you will discard. A mismatched `--browser-sha256` stops the run before measurement. **G0 remains closed** until the five missing scenarios in [PLAN.md §6.5](../PLAN.md#65-scenarios) are implemented.
+**The default run only observes leftovers.** It asks tools to close sessions normally. Even with `--scenarios all` or `--profile g0`, it records each planned `frozen`, `daemon-kill` and `client-kill` trial as inconclusive unless both disposable settings above are present. Use both only on a runner you will discard. A mismatched `--browser-sha256` stops the run before measurement. All 15 scenarios are required for G0. Hosted runs and the decision remain pending under #19.
 
 ## Scenarios
 
@@ -76,6 +76,13 @@ cargo xtask fixtures
 | `parallel` | With `all` or `g0` | Runs four sign-up flows in parallel sessions |
 | `frozen` | Disposable only, with `all` or `g0` | Confirms the freeze trigger, probes `snapshot` and `eval`, then checks both closes and recovery on reopen before intervention |
 | `daemon-kill` | Disposable only, with `all` or `g0` | Kills the daemon, counts survivors after one further command, then checks recovery and final close separately |
+| `bfcache` | With `all` or `g0` | Tests back and forward separately. Only a persisted `pageshow` replaces the button and starts reporting. A stale click must fail without clicking anything and the session must still work. |
+| `client-kill` | Disposable only, with `all` or `g0` | Interrupts the held client during a witnessed 3-second navigation. Requires confirmed termination during the request, the original daemon and a new witnessed page. |
+| `late` | With `all` or `g0` | Arms a 1.2-second timer and clicks `#late`. A server mark before insertion must follow command start. Checks the click and handler. |
+| `navigation` | With `all` or `g0` | Checks a 1.2-second response against the observed document and command exit. Separately redirects to a reserved, non-listening loopback port and requires a nonzero exit and a witnessed recovery. |
+| `long-session` | With `all` or `g0` | Tries a 300-byte ASCII name. Accepts a witnessed isolated session with clean close or a normal refusal with no request, new matching daemon or unexplained browser process. Checks the short-name session afterward. |
+
+These five scenarios use one fresh control session per round. Each main case needs 200 conclusive trials per arm for G0. Their critical outcomes are listed separately from the rate in [PLAN.md §6.4](../PLAN.md#64-metrics-and-aggregation). A browser that disables BFCache or reloads the document produces inconclusive restore trials and cannot supply the required coverage. The harness keeps the tool’s launch defaults.
 
 The smoke profile uses 1 to 10 trials per scenario. It shows that a behavior exists. It is too small to quote as a rate.
 

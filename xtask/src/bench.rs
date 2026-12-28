@@ -33,7 +33,7 @@ run.json, metadata.json, results.jsonl, artifacts/ and report.md to a new run
 directory.
 
 By default a run only observes. It never stops a daemon, a browser, or anything
-else a tool started, and the scenarios that have to (frozen, daemon-kill) are
+else a tool started, and the scenarios that have to (frozen, daemon-kill, client-kill) are
 recorded as not run.
 
 Options:
@@ -43,7 +43,7 @@ Options:
                         run refuses to start if the file differs.
   --disposable-runner   This machine exists for the run and is thrown away
                         after it. Lets the run stop the processes it proves it
-                        owns, and runs frozen and daemon-kill. Refused unless
+                        owns, and runs frozen, daemon-kill and client-kill. Refused unless
                         SNAP_BENCH_DISPOSABLE_RUNNER=1 is also set.
   --tools <dir>         Directory holding the competitor launchers.
                         Default: benchmarks/competitors/node_modules/.bin
@@ -54,7 +54,8 @@ Options:
                         agent-browser/default, agent-browser/observe
   --scenarios <list>    Comma-separated scenarios, or `all`.
                         Default for smoke: start,cold,warm,flow,traps,freshness,frames
-                        Default for g0: all, which adds parallel,frozen,daemon-kill
+                        Default for g0: all, which adds parallel,frozen,daemon-kill,
+                        client-kill,bfcache,late,navigation,long-session
   --trials <n>          Use n trials for every scenario
   --set <scenario>=<n>  Use n trials for one scenario. Repeatable.
   --ceiling-ms <n>      Harness kill ceiling per command. Default: 65000
@@ -95,15 +96,6 @@ const GATE_ARMS: [&str; 4] = [
     "agent-browser/default",
     "agent-browser/observe",
 ];
-/// Scenarios gate G0 requires that do not exist yet. Until they do, no run
-/// can count for the gate, however many samples it has.
-const GATE_SCENARIOS_NOT_IMPLEMENTED: [&str; 5] = [
-    "a ref used after a back/forward-cache restore",
-    "the client killed in the middle of a command",
-    "an element that arrives late",
-    "a slow navigation and a refused one",
-    "an over-long session name",
-];
 /// The variable that must be set, beside the flag, on a disposable runner.
 const DISPOSABLE_VARIABLE: &str = "SNAP_BENCH_DISPOSABLE_RUNNER";
 /// The file in a run's scratch directory that holds the run's secret.
@@ -127,7 +119,15 @@ fn smoke_trials(scenario: Scenario) -> usize {
         Scenario::Start | Scenario::Warm => 10,
         Scenario::Cold | Scenario::Flow => 3,
         Scenario::Traps | Scenario::Freshness => 2,
-        Scenario::Parallel | Scenario::Frames | Scenario::Frozen | Scenario::DaemonKill => 1,
+        Scenario::Parallel
+        | Scenario::Frames
+        | Scenario::Frozen
+        | Scenario::DaemonKill
+        | Scenario::Bfcache
+        | Scenario::ClientKill
+        | Scenario::Late
+        | Scenario::Navigation
+        | Scenario::LongSession => 1,
     }
 }
 
@@ -142,7 +142,12 @@ fn g0_trials(scenario: Scenario) -> usize {
         | Scenario::Traps
         | Scenario::Frames
         | Scenario::Frozen
-        | Scenario::DaemonKill => GATE_TRIALS,
+        | Scenario::DaemonKill
+        | Scenario::Bfcache
+        | Scenario::ClientKill
+        | Scenario::Late
+        | Scenario::Navigation
+        | Scenario::LongSession => GATE_TRIALS,
     }
 }
 
@@ -644,7 +649,7 @@ pub fn run(args: &[String]) -> CliResult {
     eprintln!("run {run_id}: results in {}", out.display());
     if permit.is_none() {
         eprintln!(
-            "observing only: nothing a tool starts will be stopped, and frozen and daemon-kill are recorded as not run"
+            "observing only: nothing a tool starts will be stopped, and frozen, daemon-kill and client-kill are recorded as not run"
         );
     }
     let envs: Vec<Env<'_>> = tools
@@ -1183,11 +1188,6 @@ fn gate_problems(loaded: &Loaded) -> Vec<String> {
         ));
     }
     problems.extend(report.manifest_problems(&manifest, GATE_TRIALS, GATE_SAMPLES));
-    for scenario in GATE_SCENARIOS_NOT_IMPLEMENTED {
-        problems.push(format!(
-            "gate G0 also requires a scenario that is not implemented yet: {scenario}"
-        ));
-    }
     problems
 }
 
@@ -1780,23 +1780,24 @@ mod tests {
         }
     }
 
-    /// The gate problems that remain once the unimplemented scenarios, which
-    /// block every run for now, are set aside.
-    fn other_problems(loaded: &Loaded) -> Vec<String> {
-        gate_problems(loaded)
-            .into_iter()
-            .filter(|problem| !problem.contains("not implemented yet"))
-            .collect()
-    }
-
     #[test]
-    fn a_complete_clean_gate_run_is_held_back_only_by_the_missing_scenarios() {
-        let run = loaded(clean_records(&gate_manifest()), gate_metadata());
-        assert_eq!(other_problems(&run), Vec::<String>::new());
-        // And those alone keep G0 open, whatever the sample counts.
-        let all = gate_problems(&run);
-        assert_eq!(all.len(), GATE_SCENARIOS_NOT_IMPLEMENTED.len());
-        assert!(all[0].contains("gate G0 also requires a scenario that is not implemented yet"));
+    fn gate_requires_all_new_cases() {
+        let mut records = clean_records(&gate_manifest());
+        assert!(gate_problems(&loaded(records.clone(), gate_metadata())).is_empty());
+        for scenario in [
+            "bfcache",
+            "late",
+            "navigation",
+            "long-session",
+            "client-kill",
+        ] {
+            records.retain(|r| r["scenario"] != scenario);
+            assert!(
+                gate_problems(&loaded(records.clone(), gate_metadata()))
+                    .iter()
+                    .any(|p| p.contains(&format!("{scenario}/")))
+            );
+        }
     }
 
     #[test]
@@ -1812,7 +1813,7 @@ mod tests {
         );
         let run = load(&dir.to_string_lossy()).expect("load");
         assert!(run.report.integrity.problems().is_empty());
-        let problems = other_problems(&run);
+        let problems = gate_problems(&run);
         for expected in [
             "profile is null, not \"g0\"",
             "the run's plan is not the gate plan",
@@ -1850,7 +1851,7 @@ mod tests {
         );
         // Well-formed gate metadata does not make an empty run a gate run.
         let empty = loaded(vec![complete], gate_metadata());
-        assert!(other_problems(&empty).len() > 100);
+        assert!(gate_problems(&empty).len() > 100);
         remove_run(dir);
     }
 
@@ -1859,7 +1860,7 @@ mod tests {
         let problems_with = |pointer: &str, value: Value| {
             let mut metadata = gate_metadata();
             *metadata.pointer_mut(pointer).expect("field") = value;
-            other_problems(&loaded(clean_records(&gate_manifest()), metadata))
+            gate_problems(&loaded(clean_records(&gate_manifest()), metadata))
         };
         // Each of these runs still says `gate_eligible: true` with no reasons.
         for (pointer, value, expected) in [
@@ -1930,7 +1931,7 @@ mod tests {
         narrowed.arms[0].scenarios[1].1 = 3;
         let mut metadata = gate_metadata();
         metadata["manifest"] = narrowed.to_json();
-        let problems = other_problems(&loaded(clean_records(&narrowed), metadata));
+        let problems = gate_problems(&loaded(clean_records(&narrowed), metadata));
         assert!(
             problems
                 .iter()
@@ -1948,7 +1949,7 @@ mod tests {
         let problems = |edit: &dyn Fn(&mut Vec<Value>)| {
             let mut lines = clean_records(&gate_manifest());
             edit(&mut lines);
-            other_problems(&loaded(lines, gate_metadata()))
+            gate_problems(&loaded(lines, gate_metadata()))
         };
         let position = |lines: &[Value], kind: &str| {
             lines
@@ -2078,7 +2079,7 @@ mod tests {
             let mut lines = clean_records(&gate_manifest());
             let last = lines.len() - 1;
             lines[last]["browser_sha256"] = hash;
-            other_problems(&loaded(lines, gate_metadata()))
+            gate_problems(&loaded(lines, gate_metadata()))
         };
         assert_eq!(problems_with(json!("aa")), Vec::<String>::new());
         // Updated while the run was going, or never hashed at the end.

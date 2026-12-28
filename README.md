@@ -8,7 +8,7 @@ A browser automation CLI for agent harnesses and CI, built benchmark-first. It a
 
 | Piece | State |
 |---|---|
-| Benchmark of Playwright CLI and `agent-browser` | Earlier macOS smoke runs only. Five scenarios remain before G0. See [benchmarks/README.md](benchmarks/README.md). |
+| Benchmark of Playwright CLI and `agent-browser` | Earlier macOS smoke runs only. All 15 scenarios are implemented. Hosted G0 runs are pending. See [benchmarks/README.md](benchmarks/README.md). |
 | Process containment and browser launch modules | Implemented and tested on Linux, macOS, and Windows |
 | CDP client | Implemented on an unmerged branch |
 | Browser commands | Planned. See [PLAN.md §4](PLAN.md#4-launch-cli-contract). |

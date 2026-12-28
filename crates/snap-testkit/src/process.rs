@@ -124,6 +124,19 @@ pub fn run_contained(
     stdio_grace: Duration,
     permit: Option<&KillPermit>,
 ) -> io::Result<Outcome> {
+    run_interruptible(command, deadline, stdio_grace, permit, &|| false).map(|(outcome, _)| outcome)
+}
+
+/// Interrupt only the unreaped client through its held child handle when the
+/// witness sees its request in flight. Never signal the daemon or the group
+/// for this intervention. The normal ceiling remains in force.
+pub(crate) fn run_interruptible(
+    command: &mut Command,
+    deadline: Duration,
+    stdio_grace: Duration,
+    permit: Option<&KillPermit>,
+    pending: &dyn Fn() -> bool,
+) -> io::Result<(Outcome, bool)> {
     if LIVE_READERS.load(Ordering::SeqCst) > BLOCKED_READER_LIMIT {
         return Err(io::Error::other(
             "too many earlier commands left their output pipes open",
@@ -149,6 +162,10 @@ pub fn run_contained(
     let mut pipes_closed = 0;
     let mut last_eof = None;
     let mut read_failed = false;
+    #[cfg(unix)]
+    let mut interrupted = false;
+    #[cfg(not(unix))]
+    let interrupted = false;
     let (status, exit_at, timed_out, unreaped) = loop {
         if let Some(status) = child.try_wait()? {
             break (Some(status), Instant::now(), false, false);
@@ -161,6 +178,30 @@ pub fn run_contained(
             }
             let status = reap(&mut child, REAP_GRACE);
             break (status, deadline_at, true, status.is_none());
+        }
+        // An unreaped handle prevents PID reuse. Also require a fresh
+        // complete listing with a live PID, start time and direct parent.
+        if permit.is_some()
+            && pending()
+            && ProcessTable::capture().is_ok_and(|table| {
+                table.identity(child.id()).is_some_and(|id| {
+                    table.is_alive(&id)
+                        && table
+                            .get(id.pid)
+                            .is_some_and(|info| info.parent == std::process::id())
+                })
+            })
+            && Instant::now() < deadline_at
+            && pending()
+            && child.kill().is_ok()
+        {
+            let status = reap(&mut child, REAP_GRACE);
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                interrupted = status.is_some_and(|s| s.signal() == Some(9));
+            }
+            break (status, Instant::now(), false, status.is_none());
         }
         match eof_rx.recv_timeout(POLL.min(deadline_at - now)) {
             Ok((at, failed)) => {
@@ -198,21 +239,25 @@ pub fn run_contained(
     let held_open = pipes_closed < 2;
     let (stdout, stdout_bytes) = stdout.take();
     let (stderr, stderr_bytes) = stderr.take();
-    Ok(Outcome {
-        started,
-        ended: exit_at,
-        wall: exit_at.duration_since(started),
-        eof: (!held_open).then(|| last_eof.map_or(Duration::ZERO, |at| at.duration_since(started))),
-        exit: status.and_then(|status| status.code()),
-        timed_out,
-        stdio_held_open: held_open,
-        unreaped,
-        read_failed,
-        stdout,
-        stderr,
-        stdout_bytes,
-        stderr_bytes,
-    })
+    Ok((
+        Outcome {
+            started,
+            ended: exit_at,
+            wall: exit_at.duration_since(started),
+            eof: (!held_open)
+                .then(|| last_eof.map_or(Duration::ZERO, |at| at.duration_since(started))),
+            exit: status.and_then(|status| status.code()),
+            timed_out,
+            stdio_held_open: held_open,
+            unreaped,
+            read_failed,
+            stdout,
+            stderr,
+            stdout_bytes,
+            stderr_bytes,
+        },
+        interrupted,
+    ))
 }
 
 /// Polls for the child's exit for up to `grace`.
@@ -516,6 +561,20 @@ impl ProcessTable {
                         .next()
                         .is_some_and(|program| program.ends_with(suffix))
             })
+    }
+
+    /// Negative evidence for a rejected open. A match prevents a clean
+    /// verdict and is never used to claim ownership or select a signal.
+    pub(crate) fn new_matching(
+        &self,
+        before: &Self,
+        matches: impl Fn(&ProcessInfo) -> bool,
+    ) -> bool {
+        self.rows.iter().any(|(&pid, info)| {
+            !info.zombie
+                && matches(info)
+                && self.identity(pid).is_some_and(|id| !before.is_alive(&id))
+        })
     }
 
     /// The IDs of live processes that run with a browser profile inside

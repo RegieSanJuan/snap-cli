@@ -21,6 +21,7 @@
 //! argument. Everything else a session starts is counted as unattributed and
 //! is never signalled.
 
+mod edges;
 mod latency;
 mod lifecycle;
 mod traps;
@@ -78,10 +79,15 @@ pub enum Scenario {
     Frozen,
     /// The daemon is killed while the browser is running.
     DaemonKill,
+    Bfcache,
+    ClientKill,
+    Late,
+    Navigation,
+    LongSession,
 }
 
 impl Scenario {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 15] = [
         Self::Start,
         Self::Cold,
         Self::Warm,
@@ -92,6 +98,11 @@ impl Scenario {
         Self::Frames,
         Self::Frozen,
         Self::DaemonKill,
+        Self::Bfcache,
+        Self::ClientKill,
+        Self::Late,
+        Self::Navigation,
+        Self::LongSession,
     ];
 
     pub fn name(self) -> &'static str {
@@ -106,6 +117,11 @@ impl Scenario {
             Self::Frames => "frames",
             Self::Frozen => "frozen",
             Self::DaemonKill => "daemon-kill",
+            Self::Bfcache => "bfcache",
+            Self::ClientKill => "client-kill",
+            Self::Late => "late",
+            Self::Navigation => "navigation",
+            Self::LongSession => "long-session",
         }
     }
 
@@ -174,6 +190,11 @@ impl Scenario {
             ],
             Self::Frozen => &["frozen_page"],
             Self::DaemonKill => &["daemon_killed"],
+            Self::Bfcache => &["back_restore", "forward_restore", "session_close"],
+            Self::ClientKill => &["client_killed", "session_close"],
+            Self::Late => &["late_element", "session_close"],
+            Self::Navigation => &["slow_navigation", "refused_navigation", "session_close"],
+            Self::LongSession => &["overlong_name", "session_close"],
         }
     }
 
@@ -181,7 +202,7 @@ impl Scenario {
     /// up after the failure it provokes. Such a scenario runs only for a
     /// caller that holds a [`KillPermit`].
     pub fn needs_kill_permit(self) -> bool {
-        matches!(self, Self::Frozen | Self::DaemonKill)
+        matches!(self, Self::Frozen | Self::DaemonKill | Self::ClientKill)
     }
 
     /// The latency operations this scenario measures. A probe is a command
@@ -208,7 +229,14 @@ impl Scenario {
                 ("frozen_snapshot".to_owned(), true),
                 ("frozen_eval".to_owned(), true),
             ],
-            Self::Traps | Self::Frames | Self::DaemonKill => Vec::new(),
+            Self::Traps
+            | Self::Frames
+            | Self::DaemonKill
+            | Self::Bfcache
+            | Self::ClientKill
+            | Self::Late
+            | Self::Navigation
+            | Self::LongSession => Vec::new(),
         }
     }
 
@@ -264,6 +292,11 @@ impl Scenario {
             Self::Frames => traps::frames(env, trials),
             Self::Frozen => lifecycle::frozen(env, trials),
             Self::DaemonKill => lifecycle::daemon_kill(env, trials),
+            Self::Bfcache
+            | Self::ClientKill
+            | Self::Late
+            | Self::Navigation
+            | Self::LongSession => edges::run(self, env, trials),
         }
     }
 }
@@ -706,6 +739,18 @@ impl Session<'_> {
             STDIO_GRACE,
             self.env.permit.as_ref(),
         )?;
+        self.write_command(name, stated, label, probe, check, outcome)
+    }
+
+    fn write_command(
+        &self,
+        name: &str,
+        stated: Option<Duration>,
+        label: Option<&str>,
+        probe: bool,
+        check: Option<&dyn Fn(&Outcome) -> bool>,
+        outcome: Outcome,
+    ) -> io::Result<Outcome> {
         let hang = hang_kind(&outcome, stated);
         let effect_ok = check.map(|check| outcome.ok() && check(&outcome));
         let trial = {

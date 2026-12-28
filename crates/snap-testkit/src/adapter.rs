@@ -38,6 +38,9 @@ pub enum Op<'a> {
         url: &'a str,
     },
     Snapshot,
+    ClickSelector {
+        selector: &'a str,
+    },
     /// Click the element behind a snapshot ref.
     Click {
         target: &'a str,
@@ -66,7 +69,7 @@ impl Op<'_> {
             Op::Open { .. } => "open",
             Op::Goto { .. } => "goto",
             Op::Snapshot => "snapshot",
-            Op::Click { .. } => "click",
+            Op::ClickSelector { .. } | Op::Click { .. } => "click",
             Op::Fill { .. } => "fill",
             Op::Check { .. } => "check",
             Op::Press { .. } => "press",
@@ -79,7 +82,11 @@ impl Op<'_> {
     pub fn is_action(&self) -> bool {
         matches!(
             self,
-            Op::Click { .. } | Op::Fill { .. } | Op::Check { .. } | Op::Press { .. }
+            Op::ClickSelector { .. }
+                | Op::Click { .. }
+                | Op::Fill { .. }
+                | Op::Check { .. }
+                | Op::Press { .. }
         )
     }
 }
@@ -343,6 +350,7 @@ impl ToolAdapter for PlaywrightCli {
             Op::Open { url } => vec!["open".into(), url.into()],
             Op::Goto { url } => vec!["goto".into(), url.into()],
             Op::Snapshot => vec!["snapshot".into()],
+            Op::ClickSelector { selector } => vec!["click".into(), selector.into()],
             Op::Click { target } => vec!["click".into(), target.into()],
             Op::Fill { target, value } => vec!["fill".into(), target.into(), value.into()],
             Op::Check { target } => vec!["check".into(), target.into()],
@@ -368,9 +376,11 @@ impl ToolAdapter for PlaywrightCli {
 
     fn stated_timeout(&self, op: &Op<'_>) -> Option<Duration> {
         match op {
-            Op::Click { .. } | Op::Fill { .. } | Op::Check { .. } | Op::Press { .. } => {
-                Some(Duration::from_millis(5_000))
-            }
+            Op::ClickSelector { .. }
+            | Op::Click { .. }
+            | Op::Fill { .. }
+            | Op::Check { .. }
+            | Op::Press { .. } => Some(Duration::from_millis(5_000)),
             Op::Open { .. } | Op::Goto { .. } => Some(Duration::from_millis(60_000)),
             Op::Snapshot | Op::Eval { .. } | Op::Close => None,
         }
@@ -500,6 +510,7 @@ impl ToolAdapter for AgentBrowser {
             // `open` both starts the browser and navigates an existing session.
             Op::Open { url } | Op::Goto { url } => vec!["open".into(), url.into()],
             Op::Snapshot => vec!["snapshot".into()],
+            Op::ClickSelector { selector } => vec!["click".into(), selector.into()],
             Op::Click { target } => vec!["click".into(), at(target)],
             Op::Fill { target, value } => vec!["fill".into(), at(target), value.into()],
             Op::Check { target } => vec!["check".into(), at(target)],
@@ -526,7 +537,8 @@ impl ToolAdapter for AgentBrowser {
 
     fn stated_timeout(&self, op: &Op<'_>) -> Option<Duration> {
         match op {
-            Op::Click { .. }
+            Op::ClickSelector { .. }
+            | Op::Click { .. }
             | Op::Fill { .. }
             | Op::Check { .. }
             | Op::Press { .. }
@@ -638,6 +650,10 @@ mod tests {
             tool.args("s1", &Op::Eval { expression: "1+1" }),
             strings(&["-s=s1", "eval", "() => (1+1)"])
         );
+        assert_eq!(
+            tool.args("s1", &Op::ClickSelector { selector: "#late" }),
+            strings(&["-s=s1", "click", "#late"])
+        );
         let private = dirs("pwenv");
         let env = tool.env(&private);
         assert!(env.contains(&("PLAYWRIGHT_MCP_TIMEOUT_SETTLE".to_owned(), "0".to_owned())));
@@ -683,6 +699,10 @@ mod tests {
         assert_eq!(
             observe.args("s1", &Op::Click { target: "e3" }),
             strings(&["--session", "s1", "click", "@e3", "--observe"])
+        );
+        assert_eq!(
+            observe.args("s1", &Op::ClickSelector { selector: "#late" }),
+            strings(&["--session", "s1", "click", "#late", "--observe"])
         );
         // Reading commands are unchanged.
         assert_eq!(

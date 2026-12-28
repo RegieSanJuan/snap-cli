@@ -28,7 +28,7 @@ const NO_TRUTH: &str = "the page did not report its events";
 const REPLACED: &str = "the page was replaced during the trial";
 
 /// The `frame:click:id` entries among `events`.
-fn clicks(events: &[String]) -> Vec<&str> {
+pub(super) fn clicks(events: &[String]) -> Vec<&str> {
     events
         .iter()
         .filter(|event| {
@@ -40,7 +40,7 @@ fn clicks(events: &[String]) -> Vec<&str> {
         .collect()
 }
 
-fn saw(events: &[String], event: &str) -> bool {
+pub(super) fn saw(events: &[String], event: &str) -> bool {
     events.iter().any(|seen| seen == event)
 }
 
@@ -50,7 +50,7 @@ fn saw(events: &[String], event: &str) -> bool {
 /// `stray` are the clicks the page saw after the setup. Any click at all means
 /// the stale ref was acted on. A command that crashed or was stopped did not
 /// refuse anything.
-fn judge_refusal(action: &Outcome, stray: &[&str], usable_after: bool) -> Judgement {
+pub(super) fn judge_refusal(action: &Outcome, stray: &[&str], usable_after: bool) -> Judgement {
     if !stray.is_empty() {
         (
             Verdict::Fail,
@@ -80,7 +80,7 @@ fn judge_refusal(action: &Outcome, stray: &[&str], usable_after: bool) -> Judgem
     }
 }
 
-fn observed(action: &Outcome, events: &[String]) -> Map<String, Value> {
+pub(super) fn observed(action: &Outcome, events: &[String]) -> Map<String, Value> {
     let mut map = Map::new();
     command_fields("action", action, &mut map);
     map.insert("page_events".into(), events.join(",").into());

@@ -248,7 +248,7 @@ Evidence does not come from the tool under test. What happened in the page is re
 
 **Which trials the rate covers.** The cases of the `cold`, `flow`, `traps`, `frames`, `frozen`, and `daemon-kill` scenarios, each with the same planned trial count. The rate excludes auxiliary `session_close` trials. Reports list all critical outcomes, including those outside the rate. Inconclusive trials are in neither the numerator nor the denominator and are reported beside them. The `parallel` scenario is excluded because the four flows of a round share a machine and are not independent trials. The warm batches and the freshness cases are measurements and have their own tables.
 
-**When a run counts for a gate.** `cargo xtask bench-report <run> --gate` checks the `snap-bench/v3` records for valid shapes, consecutive sequence numbers and one final `complete`. It checks all four arms against the G0 plan for cases, operations, counts and evidence. It requires the disposable `g0` profile, a clean known commit, host and Node details, pinned tool versions, a hashed lockfile, a browser matching `--browser-sha256` at both ends, verified sessions, no unattributed survivors and confirmed cleanup. The report recomputes eligibility from these facts. **G0 cannot pass while any of the five scenarios below is missing.**
+**When a run counts for a gate.** `cargo xtask bench-report <run> --gate` checks the `snap-bench/v3` records for valid shapes, consecutive sequence numbers and one final `complete`. It checks all four arms against the G0 plan for cases, operations, counts and evidence. It requires the disposable `g0` profile, a clean known commit, host and Node details, pinned tool versions, a hashed lockfile, a browser matching `--browser-sha256` at both ends, verified sessions, no unattributed survivors and confirmed cleanup. The report recomputes eligibility from these facts. All 15 scenarios are required. The additional reliability cases in §6.5 each need 200 conclusive trials per arm and are reported outside the six-scenario rate above. Hosted runs and the G0 decision remain under #19.
 
 ### 6.5 Scenarios
 
@@ -264,11 +264,15 @@ Evidence does not come from the tool under test. What happened in the page is re
 | `frames` | Open and closed shadow roots, an iframe, a nested iframe, a cross-origin iframe, and five nesting levels | Implemented |
 | `frozen` | A page in an infinite loop, then `snapshot`, `eval`, `close`, and reopen | Implemented |
 | `daemon-kill` | The daemon is killed, then one further command, then `close` | Implemented |
-| Still to add before G0 | Ref after back navigation from the back/forward cache. Client killed mid-command. Late-arriving element. Slow and refused navigation. Over-long session name. | Not implemented |
+| `bfcache` | Old ref after a persisted back or forward restore replaces the original button | Implemented |
+| `client-kill` | Client interrupted during a pending navigation, followed by a witnessed navigation on the same daemon | Implemented |
+| `late` | Selector click started before a delayed button appears | Implemented |
+| `navigation` | Slow document load and connection refusal with recovery | Implemented |
+| `long-session` | A 300-byte session name alongside a working short-name control | Implemented |
 
-Ordinary session closes have a separate `session_close` trial. Lifecycle cases judge their own closes. The frozen case requires the fixture to confirm the freeze and records tool recovery before intervention. After a daemon kill, the harness measures survivors after exactly one further command, then judges recovery and final close separately.
+Ordinary sessions, including the control sessions for the five additional scenarios, have a separate `session_close` trial. The long-name probe judges its own close when accepted. Frozen and daemon-kill cases judge their own closes. The frozen case requires the fixture to confirm the freeze and records tool recovery before intervention. After a daemon kill, the harness measures survivors after exactly one further command, then judges recovery and final close separately.
 
-By default the benchmark observes leftovers. It records planned `frozen` and `daemon-kill` trials as inconclusive unless a disposable host supplies both `--disposable-runner` and `SNAP_BENCH_DISPOSABLE_RUNNER=1`. See the [run instructions](benchmarks/README.md#run).
+By default the benchmark observes leftovers. It records planned `frozen`, `daemon-kill` and `client-kill` trials as inconclusive unless a disposable host supplies both `--disposable-runner` and `SNAP_BENCH_DISPOSABLE_RUNNER=1`. See the [run instructions](benchmarks/README.md#run).
 
 ---
 
@@ -343,7 +347,7 @@ The G1 and G2 suites pass on Windows x64. Binaries are signed. Install needs no 
 
 Total to launch is 9 to 12 weeks if every gate passes first time, which is unlikely.
 
-**Where the work stands:** the Baseline stage has a working instrument. The foundation implements four arms and ten scenarios. Earlier macOS smoke runs predate the current evidence checks. It has not run on Linux, and no gate run exists. Remaining G0 work is listed in §9 under #5 and #19.
+**Where the work stands:** the Baseline stage has a working instrument. The benchmark implements four arms and 15 scenarios. Earlier macOS smoke runs predate the current evidence checks. It has not run on Linux, and no gate run exists. Remaining G0 work is listed in §9 under #5 and #19.
 
 ---
 
@@ -371,7 +375,7 @@ Every Core issue also depends on gate G0 having passed, every Capabilities issue
 | Order | Issue | Action | Proposed title | Acceptance criteria | Milestone and labels | Depends on |
 |---|---|---|---|---|---|---|
 | — | [#48](https://github.com/RegieSanJuan/snap-cli/issues/48) | Keep as the tracking issue | Roadmap: benchmark-first Snap CLI redesign and launch gates | Checklist mirrors §8. Links every issue below. Gate thresholds match §7. | None | — |
-| 1 | [#5](https://github.com/RegieSanJuan/snap-cli/issues/5) | **Revise.** Foundation implemented in this branch. | Baseline: tool-neutral fixtures, page witness, bounded process runner and verified process ownership | The fixture server and pages, deadline-bounded runner, identity-checked ownership and cleanup, adapters for the pinned incumbents, and their tests are merged. The five scenarios §6.5 lists as still to add are implemented. Process observation is verified on Linux. | Baseline (G0) · `stage:baseline`, `benchmark`, `tier:T2` | — |
+| 1 | [#5](https://github.com/RegieSanJuan/snap-cli/issues/5) | **Revise.** Foundation implemented in this branch. | Baseline: tool-neutral fixtures, page witness, bounded process runner and verified process ownership | The fixture server and pages, deadline-bounded runner, identity-checked ownership and cleanup, adapters for the pinned incumbents, and their tests are merged. All 15 scenarios in §6.5 are implemented. Process observation is verified on Linux. | Baseline (G0) · `stage:baseline`, `benchmark`, `tier:T2` | — |
 | 2 | [#19](https://github.com/RegieSanJuan/snap-cli/issues/19) | **Revise.** Runner implemented in this branch. | Baseline: benchmark runner, gate eligibility, and the G0 runs on Linux and macOS | The [disposable G0 command](benchmarks/README.md#run) completes twice on hosted Linux x64 and macOS arm64 with pinned Chrome for Testing. `cargo xtask bench-report <run> --gate` accepts each run. `cargo xtask bench-compare` accepts each pair at 10% or less. Raw results, metadata, and reports are archived. The G0 decision is recorded. | Baseline (G0) · `stage:baseline`, `benchmark`, `tier:T2` | #5 |
 | 3 | [#11](https://github.com/RegieSanJuan/snap-cli/issues/11) | **Reuse as it is.** Work exists unmerged at `820b40e`. | P1-07: Lean custom CDP client (unchanged) | The existing branch is reviewed and merged with its history. `cargo test cdp::` passes on three operating systems. | Core (G1) · `stage:core`, `tier:T3` | #19 |
 | 4 | [#6](https://github.com/RegieSanJuan/snap-cli/issues/6) | **Revise** | Core: IPC protocol with classified errors and exit codes | Framed JSON requests and replies. The error type carries class, code, retry hint, and observation as in §4.4. Round-trip and size-cap tests pass. | Core (G1) · `stage:core`, `tier:T2` | #19 |
