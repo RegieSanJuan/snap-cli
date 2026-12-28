@@ -102,11 +102,11 @@ The benchmark measures any browser CLI against offline fixtures, judges each tri
 
 ```text
 cargo xtask bench
-      │  options, run id, scratch dirs, arm order, metadata.json
+      │  options, run.json, scratch dirs, arm order, metadata.json
       ▼
 ┌───────────────┐  Op   ┌───────────────────┐ argv + isolated env ┌─────────────────────────┐
-│ scenario::*   │ ────▶ │ adapter::         │ ───────────────────▶ │ process::run (deadline) │──▶ tool ──▶ browser
-│ (tool-neutral)│       │ ToolAdapter       │                      │ kills the group on overrun│        │
+│ scenario::*   │ ────▶ │ adapter::         │ ───────────────────▶ │ process::run_contained  │──▶ tool ──▶ browser
+│ (tool-neutral)│       │ ToolAdapter       │                      │ stops child on overrun  │        │
 └──┬─────────┬──┘       └───────────────────┘                      └─────────────────────────┘        │
    │         │ what really happened in the page                                                        │
    │         └──────────── fixture::Witness ◀── fixture::FixtureServer ◀── events reported by the page ┘
@@ -117,10 +117,10 @@ record::Recorder ──▶ results.jsonl, artifacts/ ──▶ report::Report �
 
 | Module in `snap-testkit` | Interface | Hides |
 |---|---|---|
-| `fixture` | `FixtureServer::start`, `.url(path)`, `trait Witness { collect, slow_request }` | Embedded pages, the generated catalog and nesting pages, the `/slow` endpoint and its request log, the long-poll by which a page hands over its event log, bounded reads, writes, and shutdown |
-| `process` | `run(command, deadline) -> Outcome`, `ProcessTable::capture`, `Identity`, `kill_owned(identities)` | Process groups, kill and reap at the deadline, exit time against pipe end-of-file, capped capture, `ps` parsing, identity re-checks before a signal |
+| `fixture` | `FixtureServer::start`, `.url(path)`, `trait Witness { collect, left, request }` | Embedded pages, the generated catalog and nesting pages, the `/slow` endpoint and its request log, requested event logs and one-shot reports on page departure, bounded reads, writes, and shutdown |
+| `process` | `run`, `run_contained`, `ProcessTable::capture`, `Identity`, `KillPermit`, `kill_verified` | Process groups, kill and reap at the deadline, exit time against pipe end-of-file, capped capture, `ps` parsing, identity re-checks before a signal |
 | `adapter` | `trait ToolAdapter`, `Op`, `ArmDirs`, `isolated_env`, `find_ref` | Each tool's command syntax, settings, stated timeouts, ref notation, and how the tool itself names its daemon |
-| `scenario` | `Scenario::run(env, trials)`, `Scenario::cases()` | The scripts for every case, which processes a session owns, how a trial is judged, and which critical classes an observation matches |
+| `scenario` | `Scenario::run(env, trials)`, `Scenario::cases()`, `Scenario::plan(trials)` | The scripts for every case, which processes a session owns, how a trial is judged, and which critical classes an observation matches |
 | `record` | `Recorder::create`, `.write`, `read_records -> Records` | JSON Lines layout, schema and sequence stamping, owner-only files, integrity checks |
 | `metrics`, `report` | `Summary`, `wilson_95`, `hang_threshold`, `Verdict`, `Report::from_records`, `repeatability`, `metadata_mismatches` | Percentiles, intervals, eligibility of samples, the rate's case set, coverage checks, Markdown tables |
 
@@ -129,9 +129,12 @@ Rules the benchmark keeps:
 - **The adapter is the only seam for tools.** Scenarios never name a tool. `PlaywrightCli` and `AgentBrowser` are the adapters today, and Snap CLI is added in the Core stage.
 - **The witness is the seam for evidence.** Scenarios ask a `Witness` what happened in a page. `FixtureServer` is the production adapter and tests use a scripted one, so verdict logic is covered without a browser.
 - **Verdicts need independent evidence.** A trial is pass, fail, or inconclusive. A failed setup step or unreadable evidence is inconclusive. It is never a pass.
-- **Every command has a deadline**, including the helpers that list and signal processes. A command that overruns is killed with its process group. A command that outlives the tool's own stated timeout by two seconds, or leaves the caller's pipes open, is recorded as a hang.
-- **Ownership is proven before anything is signalled.** A daemon is owned only when the tool named it for that session, it did not predate the session, and its command line matches. A process beneath it is owned only when it runs from the shared browser's own files or names one of the run's scratch directories. Any other descendant, such as a vendor's updater that the browser started, is never signalled, and a leak check that finds one still running is inconclusive. Processes are tracked by process ID and start time, and identities are re-checked against a fresh listing immediately before a signal. Nothing is matched by name.
+- **Deadlines cover exit and output.** The later of exit and pipe closure determines whether the command exceeded its deadline. The default runner stops only its overrunning child via the held handle. Helpers also have deadlines.
+- **Disposable runs require two explicit settings.** Only `--disposable-runner` with `SNAP_BENCH_DISPOSABLE_RUNNER=1` gives the runner a `KillPermit` for group termination on overrun and verified session signals. Otherwise selected `frozen` and `daemon-kill` trials are inconclusive.
+- **Session ownership requires evidence.** A tool must identify a new daemon for the session and its command line must match. Other processes must have been observed beneath an owned process with an exact profile argument inside the arm’s private directories. Each observation rechecks process ID, start time and ownership evidence. A signal requires a fresh, complete listing. Unattributed survivors make the leak check inconclusive. Only their executable file names are recorded.
+- **The cleanup command never signals processes.** `bench-cleanup` checks the run identity and scratch marker, rejects symlinks, and requires a stopped runner, no surviving recorded daemon and no profile in use there.
 - **Tools run isolated.** The environment is cleared to a short allowlist, tool state lives in directories created new for the run, and the user's tool configuration is not read. The home directory is kept, because a different home hides the macOS login keychain from the browser and raises a system dialog.
 - **Raw results come first.** Each command is appended to `results.jsonl` as it finishes, in a run directory that is created new and readable only by its owner. Reports are derived and can be rebuilt.
-- **Gate checks fail closed.** A corrupt or missing record, an unknown outcome, an unfinished run, a version that differs from its pin, a browser that changed during the run, a hand-picked configuration, or too few conclusive trials makes a run ineligible. Two runs are compared only when they describe the same experiment and measured the same operations.
+- **Reports join commands to trial evidence.** Only confirmed effects contribute successful latency samples. Refusal probes have separate timings. Reports list every critical outcome, including auxiliary closes outside the rate.
+- **Gate checks fail closed.** The report checks `snap-bench/v3` record shapes, sequence, one final completion and coverage against the four-arm G0 manifest. It verifies run settings, pins, session evidence and cleanup independently of metadata eligibility flags. Five missing scenarios still block G0. Gate comparisons require the same experiment and enforce 10% median drift. Only exploratory comparisons accept `--max-drift`.
 - **Process observation is Unix-only for now.** On other systems ownership cannot be proven, the affected trials are inconclusive, and a run is not gate eligible.

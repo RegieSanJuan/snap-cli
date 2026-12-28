@@ -33,11 +33,12 @@ This installs the pinned tools under `benchmarks/competitors/node_modules/`, whi
 # A quick check with small samples, about ten minutes
 cargo xtask bench --browser "/path/to/chrome"
 
-# Every scenario, including the slow lifecycle cases
+# Include parallel sessions. Destructive cases are recorded as inconclusive.
 cargo xtask bench --browser "/path/to/chrome" --scenarios all
 
-# A gate run: every scenario at the sample sizes gate G0 needs. This takes many hours.
-cargo xtask bench --browser "/path/to/chrome" --profile g0
+# Disposable runner only. Set BROWSER to Chrome for Testing and PINNED_SHA256
+# to its expected executable digest. G0 sample sizes take many hours.
+SNAP_BENCH_DISPOSABLE_RUNNER=1 cargo xtask bench --browser "$BROWSER" --browser-sha256 "$PINNED_SHA256" --profile g0 --disposable-runner
 
 # Rebuild the tables from a run, and check whether it may count for the gate
 cargo xtask bench-report target/bench/<run>
@@ -50,16 +51,16 @@ cargo xtask bench-compare target/bench/<first> target/bench/<second>
 # Compare any two runs loosely, for exploration only
 cargo xtask bench-compare <first> <second> --exploratory
 
-# Finish cleaning up after an interrupted run
+# Check for survivors and remove unused scratch files without stopping processes
 cargo xtask bench-cleanup target/bench/<run>
 
 # Serve the fixtures for manual inspection
 cargo xtask fixtures
 ```
 
-`SNAP_BENCH_BROWSER` can replace `--browser`. Run `cargo xtask bench --help` for every option, including `--arms`, `--trials`, `--set <scenario>=<n>`, `--seed`, and `--ceiling-ms`. Choosing arms, scenarios, or trial counts by hand makes a `g0` run ineligible for the gate, and the run says so.
+`SNAP_BENCH_BROWSER` can replace `--browser`. Run `cargo xtask bench --help` for every option, including `--arms`, `--trials`, `--set <scenario>=<n>`, `--seed`, and `--ceiling-ms`. A gate run must match the full G0 plan for arms, scenarios and trial counts.
 
-Lifecycle scenarios kill a tool's daemon on purpose. Run gate profiles on a dedicated machine or runner.
+**The default run only observes leftovers.** It asks tools to close sessions normally. Even with `--scenarios all` or `--profile g0`, it records each planned `frozen` and `daemon-kill` trial as inconclusive unless both disposable settings above are present. Use both only on a runner you will discard. A mismatched `--browser-sha256` stops the run before measurement. **G0 remains closed** until the five missing scenarios in [PLAN.md §6.5](../PLAN.md#65-scenarios) are implemented.
 
 ## Scenarios
 
@@ -73,8 +74,8 @@ Lifecycle scenarios kill a tool's daemon on purpose. Run gate profiles on a dedi
 | `freshness` | Yes | Triggers an update by timer, `fetch`, or navigation, then checks whether the next command sees it |
 | `frames` | Yes | Targets inside shadow roots, a cross-origin iframe, and frames nested five levels deep |
 | `parallel` | With `all` or `g0` | Runs four sign-up flows in parallel sessions |
-| `frozen` | With `all` or `g0` | Puts the page in an infinite loop, then runs `snapshot`, `eval`, `close`, and a reopen |
-| `daemon-kill` | With `all` or `g0` | Kills the tool's daemon, runs one more command, and counts what is left of the old browser |
+| `frozen` | Disposable only, with `all` or `g0` | Confirms the freeze trigger, probes `snapshot` and `eval`, then checks both closes and recovery on reopen before intervention |
+| `daemon-kill` | Disposable only, with `all` or `g0` | Kills the daemon, counts survivors after one further command, then checks recovery and final close separately |
 
 The smoke profile uses 1 to 10 trials per scenario. It shows that a behavior exists. It is too small to quote as a rate.
 
@@ -82,9 +83,10 @@ The smoke profile uses 1 to 10 trials per scenario. It shows that a behavior exi
 
 Every trial ends as **pass**, **fail**, or **inconclusive**.
 
-- **Evidence comes from outside the tool.** A fixture page opened for a trial records every click, input, and handler call, with its frame, and hands the log to the fixture server when the harness asks. Process evidence comes from the process table. A tool's exit status alone never proves that something happened.
+- **Evidence comes from outside the tool.** A fixture page opened for a trial records every click, input, and handler call, with its frame, and hands the log to the fixture server. Latency pages send their log once on departure to keep reporting traffic out of timed actions. Warm batches verify clicks individually, distinct fill values and navigation requests. A failed or unverified batch contributes no latency samples. Process evidence comes from the process table. A tool's exit status alone never proves that something happened.
+- **Trap and freshness checks use separate evidence.** Traps judge new events after setup. A refusal needs a nonzero exit and a working session. Freshness checks distinguish the initial state, the click and any required request, and the next command’s observation.
 - **A failed setup is inconclusive.** If a precondition fails, or the page cannot be read, the trial is recorded as inconclusive with the reason. It is never counted as a pass and never dropped.
-- **A hang is a failure wherever it happens.** A command that outlives the tool's own stated timeout by more than two seconds, runs past 60 seconds where none is stated, or leaves the caller's pipes open after it exits fails its trial.
+- **A hang is a failure wherever it happens.** The deadline covers the later of exit and end of output. A hang between trials counts against the next trial. A command that outlives the tool's own stated timeout by more than two seconds, runs past 60 seconds where none is stated, or leaves the caller's pipes open after it exits fails its trial.
 - **Critical classes** are attached to a failure where they apply: wrong target, false success, hang, leak, and unrecoverable session. A click that lands on a replacement of the element a ref was issued for is a wrong target even when the replacement looks identical. It is also tagged `retargeted`.
 
 ## Output
@@ -93,36 +95,37 @@ Each run creates a new directory, by default `target/bench/<UTC time>-<run id>/`
 
 | File | Contents |
 |---|---|
-| `metadata.json` | Record schema, gate eligibility and the reasons against it, host, CPU, Node version, browser path, version and hash, each arm's version, pin, settings and environment, lockfile hash, trial counts, arm order and its seed, harness commit |
+| `run.json` | Private run identity, runner identity, scratch path and secret used to verify cleanup. Keep this file private. |
+| `metadata.json` | Record schema, lifecycle mode, manifest, preliminary eligibility and reasons, host, CPU, Node version, browser path, version and hash, each arm's version, pin, settings and environment, lockfile hash, trial counts, arm order and its seed, harness commit |
 | `results.jsonl` | One JSON object per line, appended as each command finishes. Every line carries the schema and a sequence number. |
 | `artifacts/<arm>/<label>.txt` | The first raw output captured for each measured operation |
 | `report.md` | Tables derived from `results.jsonl` |
 
-Record types in `results.jsonl`, schema `snap-bench/v2`:
+Record types in `results.jsonl`, schema `snap-bench/v3`:
 
 | `type` | Written | Key fields |
 |---|---|---|
-| `command` | For every command run, including setup steps and warm-ups | `arm`, `scenario`, `session`, `trial_id`, `op`, `label` (set when the command is a latency sample), `wall_ms`, `eof_ms`, `exit`, `timed_out`, `stdio_held_open`, `stated_timeout_ms`, `hang_threshold_ms`, `hang`, `effect_ok`, `stdout_bytes`, `stderr_bytes`, and the start of the output |
-| `trial` | Once per trial of every case | `arm`, `scenario`, `case`, `trial`, `trial_id`, `session`, `verdict`, `critical`, `hang_kinds`, `reason`, `observed` |
+| `command` | For every command run, including setup steps and warm-ups | `arm`, `scenario`, `session`, `trial_id`, `op`, `label`, `probe`, `wall_ms`, `eof_ms`, `caller_complete_ms`, `read_failed`, `unreaped`, `exit`, `timed_out`, `stdio_held_open`, `stated_timeout_ms`, `hang_threshold_ms`, `hang`, `effect_ok`, `stdout_bytes`, `stderr_bytes`, and output excerpts for unlabeled or unsuccessful commands |
+| `trial` | Once per trial of every case | `arm`, `scenario`, `case`, `trial`, `trial_id`, `session`, `verdict`, `critical`, `hang_kinds`, `reason`, `effects_confirmed`, `observed` |
 | `owned` | When a session opens | The daemon process the tool named, whether it was verified, and whether the session runs the shared browser |
-| `cleanup` | When an error path had to close a session | `closed`, `ownership_proven`, `survivors` |
-| `sweep` | Once per arm at the end | Leftover processes found and killed |
-| `complete` | When the run finishes | Present only if every scenario ran. Carries the browser's hash at the end. |
+| `cleanup` | When an error path had to close a session | `closed`, `ownership_proven`, `survivors`, `force_killed` |
+| `arm_end` | Once per arm at the end | `verified`, `leftover_processes`, `killed`, `still_alive`, `credential_prompt_helper_running` |
+| `complete` | When the run finishes | Final record with `scenarios`, `arms`, `browser_sha256` and `cleanup_confirmed`. Skipped cases can still be present. |
 
 The probes that describe the host, browser, and tool versions run under their own deadline and are recorded in `metadata.json`, not in `results.jsonl`.
 
-A report states whether the records are intact. A corrupt line, a gap in the sequence, an unknown record, verdict, or class, or a missing `complete` record makes the run unusable for a gate.
+The report checks record shapes and sequence, requires one final `complete`, and compares coverage with the expected arms, cases, operations and counts. It derives eligibility from recorded evidence. Only operations confirmed by their trial contribute successful latency samples. Expected refusals are separate probes, compared only when both runs have enough timings.
 
 ## Isolation, ownership, and cleanup
 
 - **Private directories.** Each arm gets its own state, temporary, and working directory inside a scratch directory that is created new for the run, by default under `/tmp`, and readable only by its owner. Tools are pointed at them with their own settings: `PWTEST_DAEMON_SESSION_DIR` for Playwright CLI, and `AGENT_BROWSER_SOCKET_DIR` and `AGENT_BROWSER_CONFIG` for `agent-browser`.
-- **Cleared environment.** A tool sees a short `PATH`, your user name and home, and the private temporary directory. Nothing else is inherited, so a stray setting cannot change what an arm measures. Your own tool configuration is not read.
+- **Cleared environment.** A tool sees a short `PATH`, your user name and home, and the private temporary directory. Nothing else is inherited, so a stray setting cannot change what an arm measures. Your own tool configuration is not read. Playwright CLI runs with `NO_UPDATE_NOTIFIER=1` to suppress its daily npm check.
 - **Your home directory is kept.** On macOS a browser started with a different home cannot find the login keychain, and the system shows a "Keychain Not Found" dialog that blocks the browser. Both tools start the browser with a mock keychain, so no stored credential is read.
-- **Ownership is proven.** A daemon is treated as the run's own only when the tool itself named its process ID for that session, the process did not exist before the session, and its command line is the one that tool's daemon would have. A process beneath that daemon is owned only when it runs from the shared browser's own files or its command line names one of the run's scratch directories. Each is tracked by process ID and start time, and what it is running is checked again on every look.
-- **Other programs a browser starts are left alone.** A branded browser can start programs installed elsewhere for the user, such as its vendor's updater. Those are not the run's to stop and not the tool's to answer for. They are never signalled. If one is still running 5 seconds after a session closes, its command line is recorded as `unattributed_descendants`, the report counts it, and that leak check is inconclusive.
-- **Scoped cleanup.** Before any signal, identities are checked against a fresh process listing. A process ID that now belongs to something else is left alone. Nothing is ever matched by tool name, so your own sessions of the same tools are not touched.
-- **Every command has a deadline.** A command still running at the ceiling, 65 seconds by default, is killed with its process group.
-- **Interrupted runs.** `cargo xtask bench-cleanup <run>` kills only processes that carry that run's scratch path or match a daemon identity the run recorded, then removes the scratch directory. Do not use a tool's own "close all" command for this. It would close your other sessions too.
+- **Ownership is proven.** A daemon is treated as the run's own only when the tool itself named its process ID for that session, the process did not exist before the session, and its command line is the one that tool's daemon would have. A process beneath that daemon is owned only when it was observed below an owned process with an exact browser profile argument pointing inside the arm’s private directories. Each is tracked by process ID and start time, and what it is running is checked again on every look.
+- **Other programs a browser starts are left alone.** A branded browser can start programs installed elsewhere for the user, such as its vendor's updater. Those are not the run's to stop and not the tool's to answer for. The harness never selects them for a session signal. If one is still running 5 seconds after a session closes, only its executable file name is recorded under `unattributed_descendants`, the report counts it, and that leak check is inconclusive.
+- **Scoped cleanup.** Before signalling a session process, the harness rechecks its identity and ownership against a fresh, complete process listing. A process ID that now belongs to something else is left alone. Nothing is ever matched by tool name, so your own sessions of the same tools are not touched.
+- **Every command has a deadline.** At the ceiling (65 seconds by default), the runner stops only its direct child through the child handle. Disposable mode also permits signalling verified session processes and stopping the entire overrunning command’s process group, which may include other programs it started.
+- **Interrupted runs.** `cargo xtask bench-cleanup <run>` never signals a process. It verifies the scratch directory against `run.json` and the private marker, rejects links and active or unidentified runners, and refuses removal while a recorded daemon or a process using a profile there remains.
 
 ## Privacy
 
@@ -141,11 +144,11 @@ Raw tool output is evidence and is stored unredacted. The run directory and ever
 
 ## Validation so far
 
-All runs to date are smoke-sized runs on one machine: macOS on Apple silicon with Microsoft Edge. They show that the instrument works and that behaviors exist. They are not gate evidence and support no rate.
+Earlier versions had smoke-sized runs on one machine: macOS on Apple silicon with Microsoft Edge. They show that the instrument works and that behaviors exist. They are not gate evidence and support no rate.
 
-Two 30-sample repeat runs of the `start` and `warm` scenarios agreed within 6% on the median for 34 of 36 operations. Two `agent-browser` actions did not. Their latencies fall on steps about 12.5 ms apart, and the median moved from one step to the next between the runs, by 21% and 33%. A median over stepped values can move by a whole step however sound the timing is. Whether the 10% drift limit needs a rule for such operations is open, and has to be settled before the G0 runs.
+Two 30-sample repeat runs of the `start` and `warm` scenarios agreed within 6% on the median for 34 of 36 operations. Two `agent-browser` actions did not. Their measured latencies fell on steps about 12.5 ms apart, and the median moved from one step to the next between the runs, by 21% and 33%. A median over stepped values can move by a whole step however sound the timing is. Gate comparisons retain the approved 10% limit. Only `--exploratory` accepts `--max-drift`.
 
-Gate G0 needs two `g0` runs on hosted Linux and macOS runners with pinned Chrome for Testing, each accepted by `bench-report --gate`, and a `bench-compare` pass between them.
+Gate G0 needs two `g0` runs on each of hosted Linux x64 and macOS arm64 with pinned Chrome for Testing, each accepted by `bench-report --gate`, and a `bench-compare` pass between them.
 
 ## Adding a tool
 

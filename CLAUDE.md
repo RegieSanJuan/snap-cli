@@ -28,10 +28,11 @@ cargo deny check                                        # audit dependency advis
 cargo test -p snap-browser-cli --features e2e --test e2e browser_launch -- --nocapture  # real browser lifecycle probe
 npm ci --prefix benchmarks/competitors                  # install the pinned competitor CLIs (benchmark only)
 cargo xtask bench --browser <path>                      # run the browser CLI benchmark (smoke profile)
-cargo xtask bench --browser <path> --profile g0         # gate run: every scenario at G0 sample sizes (many hours)
+# Disposable host only. G0 remains closed pending five scenarios.
+SNAP_BENCH_DISPOSABLE_RUNNER=1 cargo xtask bench --browser "$BROWSER" --browser-sha256 "$PINNED_SHA256" --profile g0 --disposable-runner
 cargo xtask bench-report target/bench/<run> --gate      # rebuild the tables and check gate eligibility
 cargo xtask bench-compare <first> <second>              # gate check: same experiment, p50 drift 10% or less
-cargo xtask bench-cleanup target/bench/<run>            # finish cleanup after an interrupted run
+cargo xtask bench-cleanup target/bench/<run>            # remove verified unused scratch only, never signal processes
 cargo xtask fixtures                                    # serve the offline fixtures
 ```
 

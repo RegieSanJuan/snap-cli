@@ -202,14 +202,14 @@ Competitor versions are pinned in `benchmarks/competitors/package.json` and its 
 
 1. Every arm drives the same browser binary, recorded by path, version, and hash.
 2. Tool versions are pinned, recorded, and checked against the lockfile.
-3. Each tool runs with its documented defaults, plus one documented tuned configuration. Both are published. The only other settings are the shared browser path and the location of the tool's own state.
+3. Each tool runs with its documented defaults, plus one documented tuned configuration. Both are published. Both arms of each tool share the browser path and private state settings. Playwright CLI’s daily npm update check is disabled with `NO_UPDATE_NOTIFIER=1`.
 4. Tools run with a cleared environment: a short `PATH`, the user's identity and home, and a private temporary directory. Tool configuration and sessions in the user's home are not read. The home itself is kept, because on macOS a browser started with a different home cannot find the login keychain and the system raises a dialog. Both tools start the browser with a mock keychain.
 5. The trap list and thresholds are committed before any Snap CLI result exists.
 6. Traps come from both incumbents' trackers and from each tool's strengths, including cases a new tool is likely to fail.
 7. Arms run in an order shuffled per scenario from a recorded seed, which can be supplied again to replay the order. Arms are interleaved by scenario block, not by sample, so long runs are exposed to drift in the host. Gate runs use dedicated runners for that reason.
 8. Sample sizes: at least 100 eligible samples per operation for latency and at least 200 conclusive trials per case, per operating system.
 9. Timing is wall clock around the whole CLI process, from a monotonic clock, from just before spawn to observed exit. The time until the tool's output pipes close is recorded beside it.
-10. **A hang** is a command that runs past the tool's own stated timeout plus 2 seconds, or past 60 seconds where the tool states none, or that leaves the caller's output pipes open after it exits. A common harness ceiling of 65 seconds kills anything still running. Each record says which of these happened.
+10. **A hang** is a command that runs past the tool's own stated timeout plus 2 seconds, or past 60 seconds where the tool states none, or that leaves the caller's output pipes open after it exits. The deadline covers the later of exit and end of output. At the default 65-second ceiling the harness stops the command through its child handle. Only disposable runs may also stop its process group. A hang between trials counts against the next trial.
 11. Harness, fixtures, versions, raw results, and every case Snap CLI loses are published together.
 12. Maintainers of the compared tools see the results before publication.
 
@@ -230,14 +230,14 @@ Evidence does not come from the tool under test. What happened in the page is re
 - **Wrong target.** An action lands on an element other than the one the ref was issued for. This includes a replacement with the same role, name, and meaning, because a tool cannot know that a look-alike means the same thing. Such a click is also tagged `retargeted`, as a descriptive subtype. A click that lands on a covering element or in the wrong frame is a wrong target whatever the exit status.
 - **False success.** Exit 0 when the action did not happen.
 - **Hang.** Rule 10.
-- **Leak.** Any session process or browser profile directory still present 5 seconds after `close`, or 5 seconds after the daemon was killed and one further command had run. The count after a final `close` is recorded beside the second measure. A session process is the tool's daemon, or a process beneath it that runs from the shared browser's own files or uses the run's private directories. Another program the browser started, such as its vendor's updater, is never signalled and is not counted. If one is still running at the 5 second mark the check is inconclusive.
+- **Leak.** Any session process or browser profile directory still present 5 seconds after `close`, or 5 seconds after the daemon was killed and one further command had run. The count after a final `close` is recorded beside the second measure. A session process is the verified daemon or a process observed below an owned process with an exact profile argument inside the arm’s private directories. The harness rechecks process ID, start time and the original ownership evidence. Another program the browser started, such as its vendor's updater, is excluded from session signals and leak counts. If one is still running at the 5 second mark the check is inconclusive.
 - **Unrecoverable session.** Three consecutive commands fail, and the tool's own `close` and reopen do not restore service.
 
 ### 6.4 Metrics and aggregation
 
 | Metric | Definition |
 |---|---|
-| Command latency | p50 and p95 by nearest rank, per arm, scenario, and operation, over **eligible** samples: exit 0, inside the deadline, pipes closed, and effect verified. Failed and hung samples are counted beside the summary and never inside it. |
+| Command latency | p50 and p95 by nearest rank, per arm, scenario, and operation, over **eligible** samples: exit 0, inside the deadline, pipes closed, and the trial confirms that operation’s effect. A failed or unverified warm batch contributes no latency samples. Expected refusals are separate probes, compared only when both runs have enough timings. |
 | Start cost | Command latency of the tool's version flag |
 | Slow operation | Any operation whose `playwright-cli/default` p50 is 500 ms or more on that runner |
 | Flow time | Both the wall time from the first spawn to the last exit, and the sum of command times |
@@ -246,9 +246,9 @@ Evidence does not come from the tool under test. What happened in the page is re
 | Compatibility | Share of a fixed list of Playwright CLI invocations, taken from its help text, that are accepted and have the same effect on the fixtures |
 | Output cost | Bytes of stdout for the fixed flow. A token count names its tokenizer. |
 
-**Which trials the rate covers.** The cases of the `cold`, `flow`, `traps`, `frames`, `frozen`, and `daemon-kill` scenarios, each with the same number of trials. Inconclusive trials are in neither the numerator nor the denominator and are reported beside them. The `parallel` scenario is excluded because the four flows of a round share a machine and are not independent trials. The warm batches and the freshness cases are measurements and have their own tables.
+**Which trials the rate covers.** The cases of the `cold`, `flow`, `traps`, `frames`, `frozen`, and `daemon-kill` scenarios, each with the same planned trial count. The rate excludes auxiliary `session_close` trials. Reports list all critical outcomes, including those outside the rate. Inconclusive trials are in neither the numerator nor the denominator and are reported beside them. The `parallel` scenario is excluded because the four flows of a round share a machine and are not independent trials. The warm batches and the freshness cases are measurements and have their own tables.
 
-**When a run counts for a gate.** `cargo xtask bench-report <run> --gate` decides, and fails closed. A run is not eligible if a result line is corrupt or missing, a record has an unknown type, verdict, or class, the run did not finish, the profile is not `g0`, arms, scenarios, or trial counts were chosen by hand, a tool's version differs from its pin, the browser executable's hash at the end of the run differs from the one at the start, the harness was not at a clean commit, or any rate case has fewer than 200 conclusive trials for a primary arm.
+**When a run counts for a gate.** `cargo xtask bench-report <run> --gate` checks the `snap-bench/v3` records for valid shapes, consecutive sequence numbers and one final `complete`. It checks all four arms against the G0 plan for cases, operations, counts and evidence. It requires the disposable `g0` profile, a clean known commit, host and Node details, pinned tool versions, a hashed lockfile, a browser matching `--browser-sha256` at both ends, verified sessions, no unattributed survivors and confirmed cleanup. The report recomputes eligibility from these facts. **G0 cannot pass while any of the five scenarios below is missing.**
 
 ### 6.5 Scenarios
 
@@ -266,7 +266,9 @@ Evidence does not come from the tool under test. What happened in the page is re
 | `daemon-kill` | The daemon is killed, then one further command, then `close` | Implemented |
 | Still to add before G0 | Ref after back navigation from the back/forward cache. Client killed mid-command. Late-arriving element. Slow and refused navigation. Over-long session name. | Not implemented |
 
-Every session any scenario opens is also checked when it closes, and recorded as a `session_close` trial.
+Ordinary session closes have a separate `session_close` trial. Lifecycle cases judge their own closes. The frozen case requires the fixture to confirm the freeze and records tool recovery before intervention. After a daemon kill, the harness measures survivors after exactly one further command, then judges recovery and final close separately.
+
+By default the benchmark observes leftovers. It records planned `frozen` and `daemon-kill` trials as inconclusive unless a disposable host supplies both `--disposable-runner` and `SNAP_BENCH_DISPOSABLE_RUNNER=1`. See the [run instructions](benchmarks/README.md#run).
 
 ---
 
@@ -341,7 +343,7 @@ The G1 and G2 suites pass on Windows x64. Binaries are signed. Install needs no 
 
 Total to launch is 9 to 12 weeks if every gate passes first time, which is unlikely.
 
-**Where the work stands:** the Baseline stage has a working instrument. The benchmark runs four arms through ten scenarios on macOS, judges every trial against evidence from the page and the process table, and decides gate eligibility itself. It has not run on Linux, and no gate run exists. Remaining G0 work is listed in §9 under #5 and #19.
+**Where the work stands:** the Baseline stage has a working instrument. The foundation implements four arms and ten scenarios. Earlier macOS smoke runs predate the current evidence checks. It has not run on Linux, and no gate run exists. Remaining G0 work is listed in §9 under #5 and #19.
 
 ---
 
@@ -370,7 +372,7 @@ Every Core issue also depends on gate G0 having passed, every Capabilities issue
 |---|---|---|---|---|---|---|
 | — | [#48](https://github.com/RegieSanJuan/snap-cli/issues/48) | Keep as the tracking issue | Roadmap: benchmark-first Snap CLI redesign and launch gates | Checklist mirrors §8. Links every issue below. Gate thresholds match §7. | None | — |
 | 1 | [#5](https://github.com/RegieSanJuan/snap-cli/issues/5) | **Revise.** Foundation implemented in this branch. | Baseline: tool-neutral fixtures, page witness, bounded process runner and verified process ownership | The fixture server and pages, deadline-bounded runner, identity-checked ownership and cleanup, adapters for the pinned incumbents, and their tests are merged. The five scenarios §6.5 lists as still to add are implemented. Process observation is verified on Linux. | Baseline (G0) · `stage:baseline`, `benchmark`, `tier:T2` | — |
-| 2 | [#19](https://github.com/RegieSanJuan/snap-cli/issues/19) | **Revise.** Runner implemented in this branch. | Baseline: benchmark runner, gate eligibility, and the G0 runs on Linux and macOS | `cargo xtask bench --profile g0`, which runs every scenario, completes twice on hosted Linux x64 and macOS arm64 with pinned Chrome for Testing. `cargo xtask bench-report <run> --gate` accepts each run. `cargo xtask bench-compare` accepts each pair at 10% or less. Raw results, metadata, and reports are archived. The G0 decision is recorded. | Baseline (G0) · `stage:baseline`, `benchmark`, `tier:T2` | #5 |
+| 2 | [#19](https://github.com/RegieSanJuan/snap-cli/issues/19) | **Revise.** Runner implemented in this branch. | Baseline: benchmark runner, gate eligibility, and the G0 runs on Linux and macOS | The [disposable G0 command](benchmarks/README.md#run) completes twice on hosted Linux x64 and macOS arm64 with pinned Chrome for Testing. `cargo xtask bench-report <run> --gate` accepts each run. `cargo xtask bench-compare` accepts each pair at 10% or less. Raw results, metadata, and reports are archived. The G0 decision is recorded. | Baseline (G0) · `stage:baseline`, `benchmark`, `tier:T2` | #5 |
 | 3 | [#11](https://github.com/RegieSanJuan/snap-cli/issues/11) | **Reuse as it is.** Work exists unmerged at `820b40e`. | P1-07: Lean custom CDP client (unchanged) | The existing branch is reviewed and merged with its history. `cargo test cdp::` passes on three operating systems. | Core (G1) · `stage:core`, `tier:T3` | #19 |
 | 4 | [#6](https://github.com/RegieSanJuan/snap-cli/issues/6) | **Revise** | Core: IPC protocol with classified errors and exit codes | Framed JSON requests and replies. The error type carries class, code, retry hint, and observation as in §4.4. Round-trip and size-cap tests pass. | Core (G1) · `stage:core`, `tier:T2` | #19 |
 | 5 | [#7](https://github.com/RegieSanJuan/snap-cli/issues/7) | **Revise** | Core: session paths, state, locks and the stale-session reaper | Unix paths and permissions as designed. After a daemon is killed, the next command reaps the old browser and its profile, verified by marker. The `daemon-kill` scenario shows 0 survivors after one further command. | Core (G1) · `stage:core`, `tier:T2` | #19 |

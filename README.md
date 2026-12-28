@@ -8,7 +8,7 @@ A browser automation CLI for agent harnesses and CI, built benchmark-first. It a
 
 | Piece | State |
 |---|---|
-| Benchmark of Playwright CLI and `agent-browser` | Working on macOS at smoke sample sizes. No gate run exists yet. See [benchmarks/README.md](benchmarks/README.md). |
+| Benchmark of Playwright CLI and `agent-browser` | Earlier macOS smoke runs only. Five scenarios remain before G0. See [benchmarks/README.md](benchmarks/README.md). |
 | Process containment and browser launch modules | Implemented and tested on Linux, macOS, and Windows |
 | CDP client | Implemented on an unmerged branch |
 | Browser commands | Planned. See [PLAN.md §4](PLAN.md#4-launch-cli-contract). |
@@ -69,7 +69,7 @@ npm ci --prefix benchmarks/competitors
 cargo xtask bench --browser "/path/to/chrome"
 ```
 
-[benchmarks/README.md](benchmarks/README.md) covers the scenarios, output files, and limits.
+The smoke run observes leftovers and stops only its own overrunning command. Destructive cases require both `--disposable-runner` and `SNAP_BENCH_DISPOSABLE_RUNNER=1` on a disposable host. [benchmarks/README.md](benchmarks/README.md) covers browser pinning with `--browser-sha256`, the scenarios, output files, and limits.
 
 ## Documentation
 
