@@ -47,7 +47,7 @@ cargo test --workspace
 cargo deny check
 ```
 
-CI checks formatting, runs the test matrix on Linux, macOS, and Windows, checks MSRV 1.85, and runs `cargo-deny`.
+Tests and benchmark tooling share a workspace minimum of `serde_json` 1.0.157. CI checks formatting, runs the test matrix on Linux, macOS, and Windows, checks MSRV 1.85, and runs `cargo-deny`.
 
 The platform layer uses `libc` on Unix and `windows-sys` on Windows. Run the scoped process lifecycle tests with `cargo test -p snap-browser-cli platform::`. These tests launch Rust helper processes and require no installed browser.
 

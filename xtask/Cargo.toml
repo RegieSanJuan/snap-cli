@@ -11,5 +11,5 @@ publish = false
 workspace = true
 
 [dependencies]
-serde_json = "1"
-snap-testkit = { path = "../crates/snap-testkit" }
+serde_json.workspace = true
+snap-testkit = { version = "0.0.0", path = "../crates/snap-testkit" }

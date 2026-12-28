@@ -793,7 +793,9 @@ mod tests {
                 .map(|(_, v)| v.clone())
         };
         assert_eq!(get("PATH").as_deref(), Some("/node/bin:/usr/bin"));
-        assert_eq!(get("TMPDIR").as_deref(), Some("/tmp/sb-x/a0/t"));
+        for name in ["TMPDIR", "TMP", "TEMP"] {
+            assert_eq!(get(name).map(PathBuf::from), Some(dirs.root.join("t")));
+        }
         // A different home would hide the login keychain from the browser on
         // macOS and raise a system dialog, so the caller's home is kept.
         assert_eq!(get("HOME"), std::env::var("HOME").ok());

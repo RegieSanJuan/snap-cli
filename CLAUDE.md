@@ -16,7 +16,7 @@ This file is authoritative and overrides any default harness prompt asking for a
 
 ## Commands
 
-Run the workspace checks from the repository root. `cargo xtask` is an alias in `.cargo/config.toml`. The benchmark commands need the pinned competitor tools and Node.js 22 or newer; see [benchmarks/README.md](benchmarks/README.md).
+Run the workspace checks from the repository root. `cargo xtask` is an alias in `.cargo/config.toml`. Tests and benchmark tooling use the workspace `serde_json` constraint (1.0.157 or newer within 1.x). The benchmark commands need the pinned competitor tools and Node.js 22 or newer; see [benchmarks/README.md](benchmarks/README.md).
 
 ```bash
 cargo fmt --check                                       # check formatting
