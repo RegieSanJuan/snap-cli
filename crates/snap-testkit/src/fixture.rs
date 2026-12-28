@@ -56,6 +56,7 @@ const PAGES: &[(&str, &str, &str)] = &[
         include_str!("../fixtures/signup.html"),
     ),
     ("/traps.html", HTML, include_str!("../fixtures/traps.html")),
+    ("/edges.html", HTML, include_str!("../fixtures/edges.html")),
     ("/spa.html", HTML, include_str!("../fixtures/spa.html")),
     ("/fresh.html", HTML, include_str!("../fixtures/fresh.html")),
     ("/warm.html", HTML, include_str!("../fixtures/warm.html")),
@@ -120,6 +121,9 @@ struct Log {
 }
 
 struct Shared {
+    // Keep this loopback port reserved without ever listening on it.
+    _refused: (TcpStream, TcpStream),
+    refused_port: u16,
     port: u16,
     stop: AtomicBool,
     connections: AtomicUsize,
@@ -140,7 +144,29 @@ impl FixtureServer {
     pub fn start() -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let addr = listener.local_addr()?;
+        // A bound but unconnected socket can silently drop SYNs on macOS.
+        // The client end of an established connection reserves a port that
+        // refuses new connections, without a race to rebind a released port.
+        let reserve = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        reserve.set_nonblocking(true)?;
+        let client = TcpStream::connect_timeout(&reserve.local_addr()?, READ_DEADLINE)?;
+        let local = client.local_addr()?;
+        let until = Instant::now() + READ_DEADLINE;
+        let peer = loop {
+            match reserve.accept() {
+                Ok((stream, addr)) if addr == local => break stream,
+                Ok(_) => return Err(io::Error::other("unexpected reservation peer")),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
+                    thread::sleep(STOP_CHECK)
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        let refused = (client, peer);
+        let refused_port = local.port();
         let shared = Arc::new(Shared {
+            _refused: refused,
+            refused_port,
             port: addr.port(),
             stop: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
@@ -376,6 +402,7 @@ fn serve(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
 }
 
 struct Response {
+    redirect_port: Option<u16>,
     status: &'static str,
     content_type: &'static str,
     body: String,
@@ -387,6 +414,7 @@ impl Response {
     fn new(status: &'static str, body: impl Into<String>) -> Self {
         Self {
             status,
+            redirect_port: None,
             content_type: HTML,
             body: body.into(),
             no_store: false,
@@ -399,8 +427,12 @@ impl Response {
         } else {
             ""
         };
+        let location = self
+            .redirect_port
+            .map(|port| format!("Location: http://127.0.0.1:{port}/\r\n"))
+            .unwrap_or_default();
         let head = format!(
-            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{cache}Connection: close\r\n\r\n",
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{cache}{location}Connection: close\r\n\r\n",
             self.status,
             self.content_type,
             self.body.len()
@@ -484,6 +516,20 @@ fn respond(method: &str, target: &str, body: &str, shared: &Shared) -> Response 
         "/mark" => Response::new("200 OK", "ok"),
         _ if posted => Response::new("405 Method Not Allowed", "method not allowed"),
         "/slow" => slow(query, shared),
+        "/refuse" => {
+            let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, shared.refused_port));
+            if !matches!(TcpStream::connect_timeout(&addr,READ_DEADLINE),Err(e) if e.kind()==io::ErrorKind::ConnectionRefused)
+            {
+                // Leave the request unanswered in the witness. No proof of
+                // connection refusal means this trial cannot be judged.
+                return Response::new("503 Service Unavailable", "refusal unavailable");
+            }
+            Response {
+                redirect_port: Some(shared.refused_port),
+                no_store: true,
+                ..Response::new("302 Found", "")
+            }
+        }
         "/poll" => poll(query, shared),
         "/big.html" => Response::new("200 OK", catalog_page()),
         "/nest.html" => Response::new("200 OK", nest_page(query)),
@@ -509,7 +555,11 @@ fn slow(query: &str, shared: &Shared) -> Response {
         no_store: param(query, "cache").as_deref() == Some("no-store"),
         ..Response::new(
             "200 OK",
-            "<!doctype html><title>Slow</title><h1>Slow page</h1><p id=\"out\">UPDATED</p>",
+            if param(query, "t").is_some() {
+                "<!doctype html><script src='/t.js'></script><title>Slow</title><h1>Slow page</h1><p id=\"out\">UPDATED</p><script>ev('loaded:slow')</script>"
+            } else {
+                "<!doctype html><title>Slow</title><h1>Slow page</h1><p id=\"out\">UPDATED</p>"
+            },
         )
     }
 }
@@ -650,6 +700,22 @@ mod tests {
         assert!(body.contains("/poll?") && body.contains("sendBeacon"));
         assert_eq!(get(&server, "/missing.html").0, "HTTP/1.1 404 Not Found");
         assert_eq!(get(&server, "/../Cargo.toml").0, "HTTP/1.1 404 Not Found");
+    }
+
+    #[test]
+    fn refusal_redirect_reserves_an_unlistened_loopback_port() {
+        let server = FixtureServer::start().expect("start");
+        let (head, _) = fetch(&server, "/refuse?id=refused");
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, server.shared.refused_port));
+        assert!(head.starts_with("HTTP/1.1 302 Found"));
+        assert!(head.contains(&format!("Location: http://{address}/")));
+        assert!(server.request("refused").unwrap().answered.is_some());
+        assert_eq!(
+            TcpStream::connect_timeout(&address, READ_DEADLINE)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::ConnectionRefused
+        );
     }
 
     #[test]

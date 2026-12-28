@@ -1,0 +1,34 @@
+<!doctype html>
+<title>Session checks</title>
+<script src="/t.js"></script>
+<body>
+<script>
+  ev('ready');
+  if (new URLSearchParams(location.search).get('d') === 'restore') {
+    const original = document.createElement('button');
+    original.id = 'original';
+    original.textContent = 'Approve';
+    document.body.append(original);
+    addEventListener('pageshow', event => {
+      if (!event.persisted) return;
+      const replacement = original.cloneNode(true);
+      replacement.id = 'replacement';
+      original.replaceWith(replacement);
+      ev('restored');
+    });
+  }
+
+  function armLate() {
+    ev('armed');
+    setTimeout(async () => {
+      // The server timestamps this before the target becomes actionable.
+      await fetch('/mark?id=' + snapToken);
+      const button = document.createElement('button');
+      button.id = 'late';
+      button.textContent = 'Continue';
+      button.onclick = () => ev('handler:late');
+      document.body.append(button);
+      ev('inserted');
+    }, 1200);
+  }
+</script>

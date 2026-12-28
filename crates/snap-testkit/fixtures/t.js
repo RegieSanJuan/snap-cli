@@ -67,5 +67,6 @@
   // such pages would use up every connection and stall the next navigation.
   window.addEventListener('pagehide', function () { hidden = true; if (pending) pending.abort(); });
   window.addEventListener('pageshow', function (e) { if (e.persisted) { hidden = false; poll(); } });
-  poll();
+  // A pending fetch can prevent the first BFCache admission.
+  if (q.get('d') !== 'restore') poll();
 })();

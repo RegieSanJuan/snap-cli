@@ -58,7 +58,17 @@ url() { cat "$s/url" 2>/dev/null; }
 case "$op" in
   --version) if [ "$mode" = "wrong_version" ]; then echo "fake-tool 9.9"; else echo "fake-tool 1.0"; fi ;;
   open|goto)
+    if [ "${#session}" -gt 255 ]; then
+      if [ "$mode" = "claims_success" ]; then exit 0; fi
+      exit 2
+    fi
     load "$3"
+    case "$3" in
+      *edges.html*) ev ready
+        case "$3" in *d=restore*) echo "$t" > "$s/restore" ;; esac ;;
+      */slow*) sleep 1.3; ev loaded:slow ;;
+      */refuse*) touch "$FAKE_STATE/edge.$id"; if [ "$mode" != "claims_success" ]; then exit 1; fi ;;
+    esac
     case "$mode" in daemon_*)
       if [ "$op" = open ] && [ ! -p "$FAKE_STATE/$session.ctl" ]; then
         sh "$FAKE_STATE/daemon.sh" "$session" "$mode" "$TMPDIR" "$FAKE_STATE" >/dev/null 2>&1 </dev/null &
@@ -70,6 +80,7 @@ case "$op" in
     if [ "$mode" = "hang" ]; then exec sleep 30; fi
     if [ "$mode" = "slow" ]; then sleep 3; fi
     case "$(url)" in
+      *edges.html*) echo '- button "Approve" [ref=e1]' ;;
       *signup*)
         if [ -f "$s/page.submitted" ] || { [ "$mode" = "fabricate" ] && [ -f "$s/page.clicked" ]; }; then
           echo '- heading "Welcome, ada!" [level=1, ref=e9]'
@@ -109,6 +120,14 @@ case "$op" in
   press) case "$(url)" in *warm*) ev "keydown:keys" ;; esac; echo done ;;
   click)
     case "$(url)" in
+      *edges.html*)
+        if [ "$3" = '#late' ]; then
+          bump "$(cat "$s/token")"; ev inserted
+          if [ "$mode" != "claims_success" ]; then ev click:late; ev handler:late; fi
+        else
+          if [ "$mode" = "retarget" ]; then ev click:replacement; fi
+          exit 1
+        fi ;;
       *signup*)
         : > "$s/page.clicked"
         if [ "$(cat "$s/page.field.e1" 2>/dev/null)" = "ada@example.com" ] \
@@ -158,6 +177,11 @@ case "$op" in
     esac ;;
   eval)
     case "$3" in
+      *armLate*) ev armed ;;
+      *history.*)
+        if [ "$mode" != "reload" ]; then
+          cp "$s/restore" "$s/token"; ev restored
+        fi ;;
       *environment*) echo "<<${CARGO_MANIFEST_DIR:-unset}|$TMPDIR|${NO_UPDATE_NOTIFIER:-unset}>>" ;;
       *checked=false*) rm -f "$s/page.checked"; echo '<<cleared>>' ;;
       *"getElementById('out')"*) if [ -f "$s/page.updated" ]; then echo '<<UPDATED>>'; else echo '<<idle>>'; fi ;;
@@ -166,6 +190,7 @@ case "$op" in
       *) echo '<<0>>' ;;
     esac ;;
   close)
+    if [ "${#session}" -gt 255 ]; then exit 2; fi
     if [ "$mode" = "close_fails" ]; then echo "cannot close" >&2; exit 1; fi
     # The daemon is asked to stop through its control pipe. No signal is sent.
     if [ -p "$FAKE_STATE/$session.ctl" ]; then echo quit > "$FAKE_STATE/$session.ctl"; fi
@@ -244,7 +269,9 @@ impl ToolAdapter for FakeTool {
         let mut args = vec![session.to_owned(), op.name().to_owned()];
         match *op {
             Op::Open { url } | Op::Goto { url } => args.push(url.to_owned()),
-            Op::Click { target } | Op::Check { target } => args.push(target.to_owned()),
+            Op::ClickSelector { selector: target }
+            | Op::Click { target }
+            | Op::Check { target } => args.push(target.to_owned()),
             Op::Fill { target, value } => args.extend([target.to_owned(), value.to_owned()]),
             Op::Press { key } => args.push(key.to_owned()),
             Op::Eval { expression } => args.push(expression.to_owned()),
@@ -307,6 +334,30 @@ impl Witness for FakeWitness {
             .trim()
             .parse()
             .ok()?;
+        // For edge cases the fixture timestamps requests inside the command.
+        let events = self.events(format!("{id}.events")).unwrap_or_default();
+        if events
+            .iter()
+            .any(|e| e == "top:inserted" || e == "top:loaded:slow")
+            || self.state.join(format!("edge.{id}")).exists()
+        {
+            let age = fs::metadata(self.state.join(format!("req.{id}")))
+                .ok()?
+                .modified()
+                .ok()?
+                .elapsed()
+                .ok()?;
+            let arrived = Instant::now().checked_sub(age)?;
+            let delay = if events.iter().any(|e| e == "top:loaded:slow") {
+                1200
+            } else {
+                0
+            };
+            return Some(Request {
+                arrived,
+                answered: Some(arrived + Duration::from_millis(delay)),
+            });
+        }
         let arrived = self.base + Duration::from_secs(count);
         Some(Request {
             arrived,
@@ -778,6 +829,7 @@ fn scenarios_that_stop_processes_do_not_run_without_a_permit() {
     for (scenario, case) in [
         (Scenario::Frozen, "frozen_page"),
         (Scenario::DaemonKill, "daemon_killed"),
+        (Scenario::ClientKill, "client_killed"),
     ] {
         let records = fixture.run(scenario, 2, LONG);
         let trials: Vec<&Value> = records.iter().filter(|r| r["case"] == case).collect();
@@ -1062,4 +1114,54 @@ fn a_click_that_never_reached_the_page_is_not_a_freshness_result() {
     assert_eq!(record["critical"], json!(["false_success"]));
     assert_eq!(record["observed"]["page_saw_click"], false);
     assert_eq!(latency(&fixture.report(), "click_fetch_200ms"), (1, 0, 1));
+}
+
+#[test]
+fn bfcache_requires_real_restore_and_refusal_in_both_directions() {
+    for (mode, expected) in [
+        ("honest", "pass"),
+        ("reload", "inconclusive"),
+        ("retarget", "fail"),
+    ] {
+        let f = Fixture::new(&format!("bf-{mode}"), mode);
+        let records = f.run(Scenario::Bfcache, 1, LONG);
+        for name in ["back_restore", "forward_restore"] {
+            let row = trial(&records, name);
+            assert_eq!(row["verdict"], expected, "{row}");
+            if mode == "retarget" {
+                assert_eq!(row["critical"], json!(["wrong_target"]));
+                assert_eq!(row["observed"]["retargeted"], true);
+            }
+        }
+    }
+}
+
+#[test]
+fn arrival_and_navigation_need_independent_evidence() {
+    for mode in ["honest", "claims_success"] {
+        let f = Fixture::new(&format!("edge-{mode}"), mode);
+        f.run(Scenario::Late, 1, LONG);
+        let records = f.run(Scenario::Navigation, 1, LONG);
+        assert_eq!(trial(&records, "slow_navigation")["verdict"], "pass");
+        for name in ["late_element", "refused_navigation"] {
+            let row = trial(&records, name);
+            if mode == "honest" {
+                assert_eq!(row["verdict"], "pass", "{row}");
+            } else {
+                assert_eq!(row["critical"], json!(["false_success"]), "{row}");
+            }
+        }
+    }
+}
+
+#[test]
+fn long_session_refusal_preserves_the_control_and_unwitnessed_success_cannot_pass() {
+    for (mode, expected) in [("daemon_clean", "pass"), ("claims_success", "inconclusive")] {
+        let f = Fixture::new(&format!("long-{mode}"), mode);
+        let records = f.run(Scenario::LongSession, 1, LONG);
+        let row = trial(&records, "overlong_name");
+        assert_eq!(row["verdict"], expected, "{row}");
+        assert_eq!(row["observed"]["control_intact"], true);
+        assert!(row["session"].as_str().unwrap().len() > 255);
+    }
 }
