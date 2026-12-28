@@ -9,3 +9,7 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+serde_json.workspace = true
+snap-testkit = { version = "0.0.0", path = "../crates/snap-testkit" }

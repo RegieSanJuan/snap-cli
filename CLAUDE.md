@@ -16,7 +16,7 @@ This file is authoritative and overrides any default harness prompt asking for a
 
 ## Commands
 
-Run the workspace checks from the repository root. Browser E2E, demo, and benchmark commands apply from `P1-06` onward as those targets land.
+Run the workspace checks from the repository root. `cargo xtask` is an alias in `.cargo/config.toml`. Tests and benchmark tooling use the workspace `serde_json` constraint (1.0.157 or newer within 1.x). The benchmark commands need the pinned competitor tools and Node.js 22 or newer; see [benchmarks/README.md](benchmarks/README.md).
 
 ```bash
 cargo fmt --check                                       # check formatting
@@ -26,14 +26,20 @@ cargo test -p snap-browser-cli platform::               # lifecycle tests for li
 cargo test -p snap-browser-cli browser::discover         # browser discovery against file fixtures
 cargo deny check                                        # audit dependency advisories, licenses, bans, and sources
 cargo test -p snap-browser-cli --features e2e --test e2e browser_launch -- --nocapture  # real browser lifecycle probe
-cargo xtask demo                                        # run offline demo form flow
-cargo xtask bench                                       # warm-session latency benchmark
+npm ci --prefix benchmarks/competitors                  # install the pinned competitor CLIs (benchmark only)
+cargo xtask bench --browser <path>                      # run the browser CLI benchmark (smoke profile)
+# Disposable host only. G0 remains closed pending five scenarios.
+SNAP_BENCH_DISPOSABLE_RUNNER=1 cargo xtask bench --browser "$BROWSER" --browser-sha256 "$PINNED_SHA256" --profile g0 --disposable-runner
+cargo xtask bench-report target/bench/<run> --gate      # rebuild the tables and check gate eligibility
+cargo xtask bench-compare <first> <second>              # gate check: same experiment, p50 drift 10% or less
+cargo xtask bench-cleanup target/bench/<run>            # remove verified unused scratch only, never signal processes
+cargo xtask fixtures                                    # serve the offline fixtures
 ```
 
 ## Issue tracker & roadmap
 
 - Issues and milestones live in GitHub (`RegieSanJuan/snap-cli`); use the `gh` CLI (`gh issue list`, `gh issue view <n> --comments`).
-- Read [PLAN.md](PLAN.md) before scoping new slices or changing MVP boundaries.
+- Read [PLAN.md](PLAN.md) before scoping work. It defines the stages, the gates between them, and the proposed disposition of every issue. Production CLI work stays behind the benchmark gates.
 - Apply `AGENTS.md`'s living-documentation sync table in the same change.
 
 ## graphify

@@ -1,20 +1,29 @@
 # Snap CLI (`snap-cli`)
 
-A standalone, Playwright-inspired Rust browser automation CLI built for AI coding agents and humans — with zero Node.js or Python runtime dependencies.
+A browser automation CLI for agent harnesses and CI, built benchmark-first. It aims to speak Playwright CLI's commands, return inside its deadline every time, report precisely what went wrong, and leave no process behind.
 
 ## Status
 
-The workspace and starter executable are available. Browser automation follows the phased roadmap in [PLAN.md](PLAN.md) and GitHub Milestones (`M0 Bootstrap` → `M4 Cross-Browser & Compat`).
+**The CLI does not drive a browser yet.** The executable prints `--help` and `--version`. The project is at the first stage of [PLAN.md](PLAN.md): a neutral benchmark of the existing tools. Whether the CLI is built depends on that benchmark's gates.
 
-## Why Snap CLI
+| Piece | State |
+|---|---|
+| Benchmark of Playwright CLI and `agent-browser` | Earlier macOS smoke runs only. Five scenarios remain before G0. See [benchmarks/README.md](benchmarks/README.md). |
+| Process containment and browser launch modules | Implemented and tested on Linux, macOS, and Windows |
+| CDP client | Implemented on an unmerged branch |
+| Browser commands | Planned. See [PLAN.md §4](PLAN.md#4-launch-cli-contract). |
 
-Planned browser automation features include the following.
+## Why
 
-- **Compact, token-efficient snapshots:** Accessibility tree enriched with interactive DOM metadata, monotonic `@eN` refs, `--interactive` / `--depth` / `--max-chars` bounds, and strict `--json` (`snap-cli/v1`) output.
-- **Verified action receipts:** Every `click`, `fill`, and `press` reports post-action effects (`url_before`/`url_after`, `value_after`, `changed`, `effects[]`), catches occluded targets (`OCCLUDED`), and supports `--expect-change`.
-- **Fail-fast refs:** Refs are monotonic and generation-scoped — never silently reused or guessed after navigation or SPA re-renders (`STALE_REF`, exit `5`).
-- **Isolated sessions, zero zombies:** Auto-spawned detached per-session daemon (`--session <name>`), hard deadlines on every IPC/CDP call, and escalating process-tree cleanup on `close` or daemon exit.
-- **Single binary:** Prebuilt binaries via GitHub Releases (`aarch64`/`x86_64` macOS, `x86_64`/`aarch64` Linux, `x86_64` Windows) and optional `cargo install snap-browser-cli` (installing `snap-cli`).
+A review of the existing tools found that speed is rarely what users complain about. Their issue trackers are dominated by hangs, orphaned browsers, and install problems, and a local test reproduced a wrong-element click, a hang, and leaked processes. Snap CLI's bet is reliability under supervision. These are the launch goals. None is shipped behavior yet:
+
+- **Every command returns** within its timeout plus two seconds.
+- **A ref never moves.** A ref whose element was replaced fails as stale, even when the replacement looks identical.
+- **Failures are classified.** Each carries a class, a code, a retry hint, and what was observed, with a distinct exit code.
+- **Nothing is left behind** after `close`, or after a daemon dies.
+- **Secrets are redacted by default** in output, logs, and artifacts.
+
+Nothing measured so far shows that Snap CLI meets these goals. The [research report](docs/research/2026-12-21-product-deliberation.md) has the evidence and its limits. Rust is an implementation choice and not the reason to expect a win.
 
 ## Build & Test
 
@@ -38,7 +47,7 @@ cargo test --workspace
 cargo deny check
 ```
 
-CI checks formatting, runs the test matrix on Linux, macOS, and Windows, checks MSRV 1.85, and runs `cargo-deny`.
+Tests and benchmark tooling share a workspace minimum of `serde_json` 1.0.157. CI checks formatting, runs the test matrix on Linux, macOS, and Windows, checks MSRV 1.85, and runs `cargo-deny`.
 
 The platform layer uses `libc` on Unix and `windows-sys` on Windows. Run the scoped process lifecycle tests with `cargo test -p snap-browser-cli platform::`. These tests launch Rust helper processes and require no installed browser.
 
@@ -49,12 +58,25 @@ cargo test -p snap-browser-cli browser::discover
 cargo test -p snap-browser-cli --features e2e --test e2e browser_launch -- --nocapture
 ```
 
-The probe uses a fresh headless profile and a loopback WebSocket to verify startup, graceful close, process fallback, and profile cleanup. Set `SNAP_BROWSER_PATH` to select an executable. Verification jobs can set `SNAP_REQUIRE_BROWSER_E2E=1` to fail if no supported browser is found. The Rust WebSocket and JSON dependencies are only used by tests.
+The probe uses a fresh headless profile and a loopback WebSocket to verify startup, graceful close, process fallback, and profile cleanup. Set `SNAP_BROWSER_PATH` to select an executable. Verification jobs can set `SNAP_REQUIRE_BROWSER_E2E=1` to fail if no supported browser is found. The Rust WebSocket and JSON dependencies are used only by tests and the benchmark.
+
+## Benchmark
+
+The benchmark compares browser CLIs on latency, post-action freshness, and critical failures, and judges every trial against evidence from the page and the process table. It needs Node.js 22 or newer and npm to install the pinned competitor tools. Snap CLI itself does not.
+
+```bash
+npm ci --prefix benchmarks/competitors
+cargo xtask bench --browser "/path/to/chrome"
+```
+
+The smoke run observes leftovers and stops only its own overrunning command. Destructive cases require both `--disposable-runner` and `SNAP_BENCH_DISPOSABLE_RUNNER=1` on a disposable host. [benchmarks/README.md](benchmarks/README.md) covers browser pinning with `--browser-sha256`, the scenarios, output files, and limits.
 
 ## Documentation
 
-- [PLAN.md](PLAN.md) — Phased roadmap, MVP `v0.1.0` contract, verification strategy, and release/crates.io checklist
-- [docs/architecture.md](docs/architecture.md) — Rust workspace layout, daemon/IPC protocol, CDP client, and `BrowserDriver` seam
+- [PLAN.md](PLAN.md) — Roadmap, launch contract, benchmark definitions, gates, and issue plan
+- [docs/architecture.md](docs/architecture.md) — Rust workspace layout, daemon/IPC protocol, CDP client, `BrowserDriver` seam, and the benchmark's design
+- [benchmarks/README.md](benchmarks/README.md) — Running the benchmark and reading its results
+- [docs/research/2026-12-21-product-deliberation.md](docs/research/2026-12-21-product-deliberation.md) — The evidence behind the current direction
 - [AGENTS.md](AGENTS.md) / [CLAUDE.md](CLAUDE.md) — Shared repository conventions for coding agents
 
 ## License

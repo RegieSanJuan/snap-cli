@@ -1,0 +1,21 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Freshness — Bench</title></head><body>
+<script src="/t.js"></script>
+<button id="timer-0" onclick="later(0)">Timer 0</button>
+<button id="timer-200" onclick="later(200)">Timer 200</button>
+<button id="timer-450" onclick="later(450)">Timer 450</button>
+<button id="timer-800" onclick="later(800)">Timer 800</button>
+<button id="fetch-200" onclick="load(200,'')">Fetch 200</button>
+<button id="fetch-800" onclick="load(800,'')">Fetch 800</button>
+<button id="fetch-200-ns" onclick="load(200,'&cache=no-store')">Fetch 200 no-store</button>
+<button id="fetch-800-ns" onclick="load(800,'&cache=no-store')">Fetch 800 no-store</button>
+<a id="nav" href="#">Navigate 200</a>
+<p id="out">idle</p>
+<script>
+// `id` makes every request of a trial unique, so no cached response can hide
+// the delay, and lets the server report when it saw the request.
+var ID=new URLSearchParams(location.search).get('id')||'none';
+function updated(){document.getElementById('out').textContent='UPDATED';ev('updated');}
+function later(ms){setTimeout(updated,ms);}
+function load(ms,extra){fetch('/slow?ms='+ms+'&id='+encodeURIComponent(ID)+extra).then(updated);}
+document.getElementById('nav').href='/slow?ms=200&id='+encodeURIComponent(ID);
+</script></body></html>

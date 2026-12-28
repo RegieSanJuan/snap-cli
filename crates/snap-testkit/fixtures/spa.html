@@ -1,0 +1,5 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>SPA — Bench</title></head><body>
+<script src="/t.js"></script>
+<nav><button id="route" onclick="history.pushState({},'',location.pathname+location.search+'#view2');document.getElementById('view').textContent='View 2';ev('handler:route')">Go to view 2</button>
+<button id="keep" onclick="ev('handler:keep')">Stable button</button></nav>
+<h1 id="view">View 1</h1></body></html>
