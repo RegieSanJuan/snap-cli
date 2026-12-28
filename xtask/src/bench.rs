@@ -1359,29 +1359,24 @@ pub fn compare(args: &[String]) -> CliResult {
     })
 }
 
-/// Why the scratch directory of `provenance` must not be removed now, given a
+/// Why `scratch` must not be removed now, given the runner identity and a
 /// complete listing of the processes on the machine.
 ///
 /// `recorded` are the daemons the run's own records name. They and the
 /// listing are used only to refuse. Nothing here selects a process to signal.
 fn cleanup_refusal(
-    provenance: &Provenance,
+    runner: &Identity,
+    scratch: &Path,
     table: &ProcessTable,
     recorded: &[Identity],
 ) -> Option<String> {
-    let Some(runner) = &provenance.runner else {
-        return Some(
-            "the run did not record which process ran it, so it cannot be told whether the run is still going"
-                .to_owned(),
-        );
-    };
     if table.is_alive(runner) {
         return Some(format!(
             "the run is still active (process {}). Stop it, or let it finish, first.",
             runner.pid
         ));
     }
-    let using = table.using_profiles_inside(&provenance.scratch);
+    let using = table.using_profiles_inside(scratch);
     if !using.is_empty() {
         return Some(format!(
             "{} processes still run with a profile inside the scratch directory: {using:?}. This command stops nothing. Close them yourself, then run it again.",
@@ -1457,6 +1452,10 @@ pub fn cleanup(args: &[String]) -> CliResult {
     if let Some(fault) = scratch_fault(&provenance) {
         return Err(format!("{fault}. Nothing was removed."));
     }
+    // Reject incomplete provenance even where process observation is unavailable.
+    let runner = provenance.runner.as_ref().ok_or(
+        "the run did not record which process ran it, so it cannot be told whether the run is still going. Nothing was removed.",
+    )?;
     // A daemon is only ever looked for here to refuse, so a record that was
     // tampered with can at worst make this command do nothing.
     let recorded: Vec<Identity> = read_records(&dir.join("results.jsonl"))
@@ -1474,7 +1473,7 @@ pub fn cleanup(args: &[String]) -> CliResult {
     let table = ProcessTable::capture().map_err(|error| {
         format!("the process table could not be read in full ({error}). Nothing was removed.")
     })?;
-    if let Some(refusal) = cleanup_refusal(&provenance, &table, &recorded) {
+    if let Some(refusal) = cleanup_refusal(runner, &provenance.scratch, &table, &recorded) {
         return Err(format!("{refusal} Nothing was removed."));
     }
     fs::remove_dir_all(&provenance.scratch)
@@ -2409,6 +2408,14 @@ mod tests {
     #[test]
     fn cleanup_waits_for_everything_that_may_still_use_the_directory() {
         let (run, provenance) = finished_run("cleanup-in-use");
+        let refusal_for = |table: &ProcessTable, recorded: &[Identity]| {
+            cleanup_refusal(
+                provenance.runner.as_ref().expect("runner"),
+                &provenance.scratch,
+                table,
+                recorded,
+            )
+        };
         #[cfg(unix)]
         {
             let profile = provenance.scratch.join("a0/t/p1");
@@ -2418,7 +2425,7 @@ mod tests {
                 provenance.scratch.display()
             );
             // A browser still runs with a profile inside the directory.
-            let refusal = cleanup_refusal(&provenance, &listing(&rows), &[]).expect("refusal");
+            let refusal = refusal_for(&listing(&rows), &[]).expect("refusal");
             assert!(
                 refusal.contains("1 processes still run with a profile"),
                 "{refusal}"
@@ -2428,23 +2435,19 @@ mod tests {
         // A daemon the run recorded is still running.
         let daemon = identity(50, "Mon Dec 21 12:14:25 2026");
         let quiet = "   50     1   5000 S    Mon Dec 21 12:14:25 2026     node daemon.js\n";
-        let refusal = cleanup_refusal(&provenance, &listing(quiet), std::slice::from_ref(&daemon))
-            .expect("refusal");
+        let refusal = refusal_for(&listing(quiet), std::slice::from_ref(&daemon)).expect("refusal");
         assert!(refusal.contains("daemons the run recorded") && refusal.contains("[50]"));
         // The same ID belongs to something that started at another time.
         let reused = identity(50, "Mon Dec 21 09:00:00 2026");
-        assert_eq!(
-            cleanup_refusal(&provenance, &listing(quiet), &[reused]),
-            None
-        );
+        assert_eq!(refusal_for(&listing(quiet), &[reused]), None);
         // Someone only reading a file in there does not hold it open in a way
         // that matters, and is not the run's process either.
         let reader = format!(
             "   41     1   9000 S    Mon Dec 21 12:14:27 2026     /usr/bin/tail -f {}/a0/w/log\n",
             provenance.scratch.display()
         );
-        assert_eq!(cleanup_refusal(&provenance, &listing(&reader), &[]), None);
-        assert_eq!(cleanup_refusal(&provenance, &listing(""), &[daemon]), None);
+        assert_eq!(refusal_for(&listing(&reader), &[]), None);
+        assert_eq!(refusal_for(&listing(""), &[daemon]), None);
         remove_run(run);
     }
 }
